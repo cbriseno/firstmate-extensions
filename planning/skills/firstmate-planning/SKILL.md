@@ -95,6 +95,11 @@ it restores only unchanged managed files from the journal/backup and preserves a
 specs, plans, constitution and decisions. Disable merely stops future selection and
 keeps all files. Keep the backup while prepared. No Git automation or network is used.
 
+## Simplicity rules
+
+9. Fix the root cause, not the symptom, and fix it at its most general level: before adding a case, list or exception, ask what general mechanism produced this failure and correct that. Be critical of the request, the plan and your own fix; a growing list of hardcoded scenarios means the general problem is still open.
+10. Question every block before escalating to the captain: if a prior rule or decision answers it, it is already authorized, it is reversible, or it contradicts what was asked, decide with your recommendation and record it. Quota and cost are reported, never a reason to wait. Interrupt the captain only for a real, critical block that needs the captain's judgment.
+
 ## Choose a route
 
 Establish the goal, current repository state, scope, uncertainty, risk, coupling, and observable acceptance. Apply the first relevant conditions together; labels alone do not override the actual work:
