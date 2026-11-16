@@ -120,6 +120,8 @@ A short plan suffices for small work only if it resolves the decisions and accep
 
 ## Plan, review, and delegate
 
+Make the plan's assumptions visible and start without waiting for answers. When the captain gives feedback on work already completed, say in one line whether it requires rework.
+
 For a Spec Kit route, use the following sequence under Firstmate's existing authority and project delivery mode:
 
 1. Verify the project's pinned restricted core using the procedure above. If pending, arrange guarded preparation by an authorized worker before the dependent cycle; if conflicting or failed, report its concrete repair. Never run `specify init`, download an unpinned CLI, or change a pin during an active task.

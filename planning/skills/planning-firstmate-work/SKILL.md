@@ -36,6 +36,8 @@ ask Firstmate to arrange the extension's guarded preparation in an authorized wo
 
 ## Steps
 
+Make the plan's assumptions visible and start without waiting for answers. When the captain gives feedback on work already completed, say in one line whether it requires rework.
+
 1. Read the brief, current requirements, relevant project instructions, repository
    state, and any existing plan. Identify invariants, known decisions, uncertainties,
    and evidence needed. Respect current authorized instructions when an older plan
