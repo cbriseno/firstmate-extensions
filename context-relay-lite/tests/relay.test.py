@@ -201,4 +201,46 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
                                     env=env, capture_output=True, text=True, timeout=10)
             assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result
             assert not mark.exists(), 'successful watch cleans the mark'
+    # A real startup denial left the old supervisor alive (live-4.log).
+    # Pin that same retention path, including a dead or reused vigilance PID.
+    (home / 'config/relay-lite.json').write_text(json.dumps({
+        'threshold_tokens': 1, 'thresholds': {'supervisor': {'codex': {'tokens': 10}}}}))
+    transcript = home / 'supervisor.jsonl'
+    transcript.write_text(json.dumps(codex_row) + '\n')
+    payload = json.dumps({'cwd': str(home), 'transcript_path': str(transcript)})
+    probe = [sys.executable, str(here / 'relay-check'), '--json', '--supervisor', str(home)]
+    result = subprocess.run(probe, input=payload, text=True, capture_output=True, env=env)
+    assert json.loads(result.stdout)['role'] == 'supervisor' and json.loads(result.stdout)['state'] == 'reached'
+    payload_outside = json.dumps({'cwd': str(home / 'elsewhere'), 'transcript_path': str(transcript)})
+    result = subprocess.run(probe, input=payload_outside, text=True, capture_output=True, env=env)
+    assert json.loads(result.stdout)['state'] == 'skipped'
+    (home / 'config/relay-lite.json').write_text('{"threshold_tokens": 1}')
+    result = subprocess.run(probe, input=payload, text=True, capture_output=True, env=env)
+    assert json.loads(result.stdout)['state'] == 'below', 'primary scalar must not activate supervisor'
+    handoff = home / 'handoff.md'
+    handoff.write_text('Pending supervision item\n')
+    mark = home / 'state/relay-start.supervisor'
+    with subprocess.Popen(['sleep', '60']) as old_vigilance, subprocess.Popen(['sleep', '60']) as new_vigilance:
+        watch = ['bash', str(here / 'relay'), '--watch-supervisor', str(home), 'new-pane',
+                 str(mark), str(handoff), str(old_vigilance.pid)]
+        try:
+            for content in ('', 'started', 'watching 999999999', f'watching {old_vigilance.pid}'):
+                mark.write_text(content)
+                log.write_text('')
+                result = subprocess.run(watch, capture_output=True, text=True, env=env, timeout=10)
+                assert result.returncode != 0 and 'pane close' not in log.read_text()
+                assert old_vigilance.poll() is None, 'old vigilance must remain until successor is watching'
+            result = subprocess.run(['bash', str(here / 'relay'), '--ready', str(home), str(mark),
+                                     str(new_vigilance.pid)], capture_output=True, text=True, env=env)
+            assert result.returncode == 0, result.stderr
+            log.write_text('')
+            result = subprocess.run(watch, capture_output=True, text=True, env=env, timeout=10)
+            assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result.stderr
+            old_vigilance.wait(timeout=5)
+            assert new_vigilance.poll() is None and not mark.exists()
+            assert 'Pending supervision item' in handoff.read_text() and 'successor vigilance PID' in handoff.read_text()
+        finally:
+            if old_vigilance.poll() is None: old_vigilance.terminate()
+            new_vigilance.terminate()
+print('PASS: supervisor role, disabled defaults, startup denial retains old vigilance, confirmed successor closes old pane')
 print('PASS: threshold for both harnesses; startup mark before lock wait; dialogs retain primary; watch resumes the same pane')

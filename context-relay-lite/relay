@@ -10,15 +10,51 @@
 # answer authorized startup dialogs, then watch again, keeping this same pane.
 # After 60 s, or immediately for login, keep the primary and use its configured
 # alert route with the blocking screen. Never start a second successor on retry.
+# Supervisor mode (no Firstmate lock):
+# relay --supervisor HOME HARNESS MODEL EFFORT HANDOFF OLD_VIGILANCE_PID
+# relay --watch-supervisor HOME NEW_PANE START_FILE HANDOFF OLD_VIGILANCE_PID
+# Successor, only AFTER reading HANDOFF and starting its own vigilance:
+# relay --ready HOME START_FILE NEW_VIGILANCE_PID
+# HOME is the supervisor cwd; HANDOFF must be an absolute, existing file.
+# Keep the current harness/model/effort (configured is primary-only).
+# The successor must use its actual background vigilance PID, not a shell PID.
+# Login or >60 s startup: retain the old supervisor and use its alert route.
 set -eu
+if [ "${1:-}" = --help ]; then
+  sed -n '2,/^set -eu/p' "$0" | sed '$d;s/^# \{0,1\}//'
+  exit 0
+fi
+supervisor=0
+case "${1:-}" in
+  --supervisor|--watch-supervisor) supervisor=1 ;;
+  --ready)
+    home=${2:?supervisor home} started=${3:?start file} vigilance=${4:?vigilance PID}
+    case "$started" in "$home"/state/relay-start.*) ;; *) exit 2 ;; esac
+    case "$vigilance" in ''|*[!0-9]*|0|1) exit 2 ;; esac
+    [ -f "$started" ] && kill -0 "$vigilance" 2>/dev/null || exit 2
+    printf 'watching %s' "$vigilance" > "$started"
+    exit 0 ;;
+esac
 pane=${HERDR_PANE_ID:?relay must run inside a Herdr pane}
-if [ "${1:-}" = --watch ]; then
+if [ "$supervisor" = 1 ]; then
+  if [ "$1" = --watch-supervisor ]; then
+    handoff=${5:?absolute handoff file} old_vigilance=${6:?outgoing vigilance PID}
+  else
+    handoff=${6:?absolute handoff file} old_vigilance=${7:?outgoing vigilance PID}
+  fi
+  case "$handoff" in /*) ;; *) echo 'relay: handoff must be absolute' >&2; exit 2 ;; esac
+  [ -f "$handoff" ] || { echo 'relay: missing handoff' >&2; exit 2; }
+  case "$old_vigilance" in ''|*[!0-9]*|0|1) echo 'relay: invalid vigilance PID' >&2; exit 2 ;; esac
+fi
+if [ "${1:-}" = --watch ] || [ "${1:-}" = --watch-supervisor ]; then
   home=${2:?firstmate home} new=${3:?new pane} started=${4:?start file}
   case "$started" in "$home"/state/relay-start.*) ;; *) echo 'relay: wrong start file' >&2; exit 2 ;; esac
   [ "$new" != "$pane" ] && [ -f "$started" ] || { echo 'relay: invalid successor or missing start file' >&2; exit 2; }
 else
+  [ "$supervisor" = 0 ] || shift
   home=${1:?firstmate home} harness=${2:?harness: claude or codex} model=${3:?model} effort=${4:?effort}
   if [ "$effort" = configured ]; then
+    [ "$supervisor" = 0 ] || { echo "relay: supervisor requires explicit effort" >&2; exit 2; }
     effort=$(cat "$home/config/primary-effort") || { echo 'relay: cannot read config/primary-effort' >&2; exit 2; }
     case "$effort" in
       low|medium|high|xhigh|max|ultra) ;;
@@ -30,13 +66,20 @@ else
     codex) cmd=(codex --no-daemon) m=(-m "$model") e=(-c "model_reasoning_effort=$effort") ;;
     *) echo "relay: unsupported harness '$harness' (claude or codex)" >&2; exit 2 ;;
   esac
-  old=$(herdr pane process-info --pane "$pane" |
-    python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["process_info"]["foreground_processes"][0]["pid"])')
+  if [ "$supervisor" = 0 ]; then
+    old=$(herdr pane process-info --pane "$pane" |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["process_info"]["foreground_processes"][0]["pid"])')
+  fi
   mkdir -p "$home/state"
   started=$(mktemp "$home/state/relay-start.XXXXXX")
-  printf -v start_command 'printf started > %q && while kill -0 %q 2>/dev/null; do sleep 1; done && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started" "$old"
-  printf -v start_command '(cd %q && %s)' "$home" "$start_command"
-  prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started before waiting for the previous primary to release its lock. Then read the stow result and current state, and keep every pending item."
+  if [ "$supervisor" = 0 ]; then
+    printf -v start_command 'printf started > %q && while kill -0 %q 2>/dev/null; do sleep 1; done && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started" "$old"
+    printf -v start_command '(cd %q && %s)' "$home" "$start_command"
+    prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started before waiting for the previous primary to release its lock. Then read the stow result and current state, and keep every pending item."
+  else
+    printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
+    prompt="Take over as the captain's supervisor in $home. Read the complete handoff at $handoff and preserve all pending work and notification policy. Start the vigilance specified there in the background, verify it is running, then confirm readiness by running: $ready_command . Use the actual vigilance PID. Do not write readiness before watching. This is a supervisor relay, not a Firstmate primary session; do not run fm-session-start.sh."
+  fi
   [ "$model" = - ] || cmd+=("${m[@]}")
   [ "$effort" = - ] || cmd+=("${e[@]}")
   cmd+=("$prompt")
@@ -45,7 +88,21 @@ else
   herdr pane run "$new" "cd $(printf %q "$home") && $(printf '%q ' "${cmd[@]}")"
 fi
 for ((i=0; i<${RELAY_WAIT_SECONDS:-5}; i++)); do
-  if [ "$(cat "$started")" = started ]; then
+  ready=$(cat "$started")
+  if [ "$supervisor" = 1 ]; then
+    vigilance=${ready#watching }
+    case "$vigilance" in ''|*[!0-9]*|0|1) ready= ;;
+      *) kill -0 "$vigilance" 2>/dev/null && ready=started || ready= ;;
+    esac
+  fi
+  if [ "$ready" = started ]; then
+    if [ "$supervisor" = 1 ]; then
+      [ "$vigilance" != "$old_vigilance" ] || { echo 'relay: successor reused old vigilance' >&2; exit 2; }
+      if kill -0 "$old_vigilance" 2>/dev/null; then
+        kill "$old_vigilance"
+      fi
+      printf '\nSupervisor relay %s: %s -> %s; successor vigilance PID %s confirmed.\n' "$(date -u +%FT%TZ)" "$pane" "$new" "$vigilance" >> "$handoff"
+    fi
     herdr pane close "$pane"
     rm -f -- "$started"
     exit 0
@@ -53,6 +110,10 @@ for ((i=0; i<${RELAY_WAIT_SECONDS:-5}; i++)); do
   sleep 1
 done
 printf 'relay: successor in pane %s has not written its start mark; this primary stays. Read and answer authorized startup dialogs, then resume this SAME successor:\n' "$new" >&2
-printf '%q --watch %q %q %q\n' "$0" "$home" "$new" "$started" >&2
+if [ "$supervisor" = 1 ]; then
+  printf '%q --watch-supervisor %q %q %q %q %q\n' "$0" "$home" "$new" "$started" "$handoff" "$old_vigilance" >&2
+else
+  printf '%q --watch %q %q %q\n' "$0" "$home" "$new" "$started" >&2
+fi
 herdr pane read "$new" --source recent-unwrapped --lines 60 >&2 || true
 exit 1
