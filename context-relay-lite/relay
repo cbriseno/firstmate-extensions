@@ -72,21 +72,45 @@ else
       python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["process_info"]["foreground_processes"][0]["pid"])')
   fi
   mkdir -p "$home/state"
-  started=$(mktemp "$home/state/relay-start.XXXXXX")
-  if [ "$supervisor" = 0 ]; then
-    printf -v start_command 'printf started > %q && while kill -0 %q 2>/dev/null; do sleep 1; done && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started" "$old"
-    printf -v start_command '(cd %q && %s)' "$home" "$start_command"
-    prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started before waiting for the previous primary to release its lock. Then read the stow result and current state, and keep every pending item."
+  # Serialize launches and identify the outgoing process, including PID reuse.
+  identity_pid=${old:-$old_vigilance}
+  identity=$(python3 - "$pane" "$identity_pid" "$supervisor" <<'PYCODE'
+import base64, pathlib, sys
+pane, pid, mode = sys.argv[1:]
+try:
+    start = pathlib.Path('/proc', pid, 'stat').read_text().rsplit(')', 1)[1].split()[19]
+except (OSError, IndexError):
+    start = 'unknown'
+boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+print(base64.urlsafe_b64encode(pane.encode()).decode().rstrip('=') + '.' + mode + '.' + boot + '.' + pid + '.' + start)
+PYCODE
+  )
+  record="$home/state/relay-launch.$identity"
+  exec 9>"$home/state/relay-launch.lock"
+  flock -x 9
+  if [ -f "$record" ]; then
+    { IFS= read -r new; IFS= read -r started; } < "$record"
+    flock -u 9
+    [ -f "$started" ] || { echo "relay: successor $new already completed" >&2; exit 1; }
   else
-    printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
-    prompt="Take over as the captain's supervisor in $home. Read the complete handoff at $handoff and preserve all pending work and notification policy. Start the vigilance specified there in the background in the host context outside any tool sandbox, verify it is running, then confirm readiness in that same host context by running: $ready_command . Use the actual vigilance PID. Do not write readiness before watching. This is a supervisor relay, not a Firstmate primary session; do not run fm-session-start.sh."
+    started=$(mktemp "$home/state/relay-start.XXXXXX")
+    if [ "$supervisor" = 0 ]; then
+      printf -v start_command 'printf started > %q && while kill -0 %q 2>/dev/null; do sleep 1; done && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started" "$old"
+      printf -v start_command '(cd %q && %s)' "$home" "$start_command"
+      prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started before waiting for the previous primary to release its lock. Then read the stow result and current state, and keep every pending item."
+    else
+      printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
+      prompt="Take over as the captain's supervisor in $home. Read the complete handoff at $handoff and preserve all pending work and notification policy. Start the vigilance specified there in the background in the host context outside any tool sandbox, verify it is running, then confirm readiness in that same host context by running: $ready_command . Use the actual vigilance PID. Do not write readiness before watching. This is a supervisor relay, not a Firstmate primary session; do not run fm-session-start.sh."
+    fi
+    [ "$model" = - ] || cmd+=("${m[@]}")
+    [ "$effort" = - ] || cmd+=("${e[@]}")
+    cmd+=("$prompt")
+    new=$(herdr pane split "$pane" --direction right --cwd "$home" --no-focus |
+      python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["pane"]["pane_id"])')
+    printf '%s\n%s\n' "$new" "$started" > "$record"
+    herdr pane run "$new" "cd $(printf %q "$home") && $(printf '%q ' "${cmd[@]}")"
+    flock -u 9
   fi
-  [ "$model" = - ] || cmd+=("${m[@]}")
-  [ "$effort" = - ] || cmd+=("${e[@]}")
-  cmd+=("$prompt")
-  new=$(herdr pane split "$pane" --direction right --cwd "$home" --no-focus |
-    python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["pane"]["pane_id"])')
-  herdr pane run "$new" "cd $(printf %q "$home") && $(printf '%q ' "${cmd[@]}")"
 fi
 for ((i=0; i<${RELAY_WAIT_SECONDS:-5}; i++)); do
   ready=$(cat "$started")

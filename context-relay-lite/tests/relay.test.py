@@ -148,7 +148,7 @@ command = sys.argv[2]
 if command == 'split':
     print(json.dumps({'result': {'pane': {'pane_id': 'new-pane'}}}))
 elif command == 'process-info':
-    print(json.dumps({'result': {'process_info': {'foreground_processes': [{'pid': 4242}]}}}))
+    print(json.dumps({'result': {'process_info': {'foreground_processes': [{'pid': int(os.environ.get('FAKE_PID', '4242'))}]}}}))
 elif command == 'get':
     print(json.dumps({'result': {'pane': {'agent': os.environ['FAKE_AGENT'], 'agent_status': os.environ['FAKE_STATUS']}}}))
 elif command == 'read':
@@ -160,7 +160,8 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     env.update(PATH=f'{fake}:{env["PATH"]}', HERDR_PANE_ID='old-pane', HERDR_LOG=str(log),
                FAKE_STATUS='working', RELAY_WAIT_SECONDS='1', RELAY_HOME=str(home), FAKE_STARTED='yes')
     command = ['bash', str(here / 'relay'), str(home)]
-    for harness, flag in (('claude', '--effort high'), ('codex', '--no-daemon -m m1 -c model_reasoning_effort=high')):
+    for index, (harness, flag) in enumerate((('claude', '--effort high'), ('codex', '--no-daemon -m m1 -c model_reasoning_effort=high'))):
+        env['FAKE_PID'] = str(4242 + index)
         log.write_text('')
         env.update(FAKE_AGENT=harness, FAKE_SCREEN=str(here / 'tests/startup-dialogs' / (harness + '.txt')))
         result = subprocess.run(command + [harness, 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
@@ -169,12 +170,14 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
         assert split.startswith('pane split old-pane') and close == 'pane close old-pane', log.read_text()
         assert run.startswith('pane run new-pane') and harness in run and flag in run, run
         assert run.index('printf') < run.index('kill') < run.index('fm-session-start.sh'), run
-        assert '4242' in run and 'relay-start.' in run, run
+        assert env['FAKE_PID'] in run and 'relay-start.' in run, run
+    env['FAKE_PID'] = '4244'
     log.write_text('')
     result = subprocess.run(command + ['codex', '-', '-'], env=env, capture_output=True, text=True, timeout=10)
     run = log.read_text().splitlines()[2]
     assert result.returncode == 0 and ' -m ' not in run and 'model_reasoning_effort' not in run, run
 
+    env['FAKE_PID'] = '4245'
     (home / 'config/primary-effort').write_text('low\n')
     log.write_text('')
     result = subprocess.run(command + ['claude', 'm1', 'configured'], env=env, capture_output=True, text=True, timeout=10)
@@ -184,10 +187,34 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     result = subprocess.run(command + ['claude', 'm1', 'configured'], env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 2 and not log.read_text(), result.stderr
 
+    # Repeated and concurrent invocations belong to the same outgoing process.
+    env.update(FAKE_STARTED='no', FAKE_PID='5000', FAKE_SCREEN=str(here / 'tests/startup-dialogs/codex.txt'))
+    log.write_text('')
+    args = command + ['codex', '-', '-']
+    with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first, \
+         subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as second:
+        _, err1 = first.communicate(timeout=10)
+        _, err2 = second.communicate(timeout=10)
+        assert first.returncode == second.returncode == 1
+    again = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
+    assert again.returncode == 1
+    watch1 = next(line for line in err1.splitlines() if ' --watch ' in line)
+    assert watch1 in err2 and watch1 in again.stderr, (err1, err2, again.stderr)
+    assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 1, log.read_text()
+    assert sum(line.startswith('pane run ') for line in log.read_text().splitlines()) == 1, log.read_text()
+    # A later primary in the same pane is a different relay.
+    env['FAKE_PID'] = '5001'
+    later = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
+    assert later.returncode == 1 and watch1 not in later.stderr
+    assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 2
+    for mark in (home / 'state').glob('relay-start.*'): mark.unlink()
+    env['FAKE_PID'] = '6000'
+
     env['FAKE_STARTED'] = 'no'
     for harness in ('claude', 'codex'):
         env.update(FAKE_AGENT=harness, FAKE_SCREEN=str(here / 'tests/startup-dialogs' / (harness + '.txt')))
         for status in ('working', 'done', 'idle', 'blocked'):
+            env['FAKE_PID'] = str(int(env['FAKE_PID']) + 1)
             log.write_text('')
             env['FAKE_STATUS'] = status  # label alone must NEVER close the primary
             result = subprocess.run(command + [harness, '-', '-'], env=env, capture_output=True, text=True, timeout=10)
