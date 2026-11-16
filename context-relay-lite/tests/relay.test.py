@@ -139,6 +139,19 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     log = home / 'herdr.log'
     fake = home / 'bin'
     fake.mkdir()
+    # Model macOS: no flock and no readable Linux procfs; ps supplies lstart.
+    (fake / 'flock').write_text('#!/bin/sh\nexit 127\n')
+    (fake / 'flock').chmod(0o755)
+    (fake / 'ps').write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_START"\n')
+    (fake / 'ps').chmod(0o755)
+    (fake / 'sitecustomize.py').write_text("""import pathlib
+original = pathlib.Path.read_text
+def read_text(path, *args, **kwargs):
+    if str(path).startswith('/proc/'):
+        raise OSError('procfs unavailable')
+    return original(path, *args, **kwargs)
+pathlib.Path.read_text = read_text
+""")
     (fake / 'herdr').write_text('''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
@@ -158,7 +171,8 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
 ''')
     (fake / 'herdr').chmod(0o755)
     env.update(PATH=f'{fake}:{env["PATH"]}', HERDR_PANE_ID='old-pane', HERDR_LOG=str(log),
-               FAKE_STATUS='working', RELAY_WAIT_SECONDS='1', RELAY_HOME=str(home), FAKE_STARTED='yes')
+               FAKE_STATUS='working', RELAY_WAIT_SECONDS='1', RELAY_HOME=str(home), FAKE_STARTED='yes',
+               FAKE_START='Mon Nov 16 11:00:00 2026', PYTHONPATH=str(fake))
     command = ['bash', str(here / 'relay'), str(home)]
     for index, (harness, flag) in enumerate((('claude', '--effort high'), ('codex', '--no-daemon -m m1 -c model_reasoning_effort=high'))):
         env['FAKE_PID'] = str(4242 + index)
@@ -202,13 +216,14 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     assert watch1 in err2 and watch1 in again.stderr, (err1, err2, again.stderr)
     assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 1, log.read_text()
     assert sum(line.startswith('pane run ') for line in log.read_text().splitlines()) == 1, log.read_text()
-    # A later primary in the same pane is a different relay.
-    env['FAKE_PID'] = '5001'
+    # PID reuse with a different process start is a later relay.
+    env['FAKE_START'] = 'Mon Nov 16 12:00:00 2026'
     later = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
     assert later.returncode == 1 and watch1 not in later.stderr
     assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 2
     for mark in (home / 'state').glob('relay-start.*'): mark.unlink()
     env['FAKE_PID'] = '6000'
+    env['FAKE_START'] = 'Mon Nov 16 11:00:00 2026'
 
     env['FAKE_STARTED'] = 'no'
     for harness in ('claude', 'codex'):

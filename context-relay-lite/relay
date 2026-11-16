@@ -74,23 +74,16 @@ else
   mkdir -p "$home/state"
   # Serialize launches and identify the outgoing process, including PID reuse.
   identity_pid=${old:-$old_vigilance}
-  identity=$(python3 - "$pane" "$identity_pid" "$supervisor" <<'PYCODE'
-import base64, pathlib, sys
-pane, pid, mode = sys.argv[1:]
-try:
-    start = pathlib.Path('/proc', pid, 'stat').read_text().rsplit(')', 1)[1].split()[19]
-except (OSError, IndexError):
-    start = 'unknown'
-boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-print(base64.urlsafe_b64encode(pane.encode()).decode().rstrip('=') + '.' + mode + '.' + boot + '.' + pid + '.' + start)
-PYCODE
-  )
+  start=$(ps -o lstart= -p "$identity_pid" 2>/dev/null) || start=
+  [ -n "$start" ] || start=unknown
+  identity=$(python3 -c 'import base64, sys; print(base64.urlsafe_b64encode("\0".join(sys.argv[1:]).encode()).decode().rstrip("="))' "$pane" "$supervisor" "$identity_pid" "$start")
   record="$home/state/relay-launch.$identity"
-  exec 9>"$home/state/relay-launch.lock"
-  flock -x 9
+  launch_lock="$home/state/relay-launch.lock"
+  until mkdir "$launch_lock" 2>/dev/null; do sleep 1; done
+  trap 'rmdir -- "$launch_lock"' EXIT
+  trap 'exit 1' HUP INT TERM
   if [ -f "$record" ]; then
     { IFS= read -r new; IFS= read -r started; } < "$record"
-    flock -u 9
     [ -f "$started" ] || { echo "relay: successor $new already completed" >&2; exit 1; }
   else
     started=$(mktemp "$home/state/relay-start.XXXXXX")
@@ -109,8 +102,9 @@ PYCODE
       python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["pane"]["pane_id"])')
     printf '%s\n%s\n' "$new" "$started" > "$record"
     herdr pane run "$new" "cd $(printf %q "$home") && $(printf '%q ' "${cmd[@]}")"
-    flock -u 9
   fi
+  rmdir -- "$launch_lock"
+  trap - EXIT HUP INT TERM
 fi
 for ((i=0; i<${RELAY_WAIT_SECONDS:-5}; i++)); do
   ready=$(cat "$started")
