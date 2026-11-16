@@ -17,7 +17,8 @@
 # relay --ready HOME START_FILE NEW_VIGILANCE_PID
 # HOME is the supervisor cwd; HANDOFF must be an absolute, existing file.
 # Keep the current harness/model/effort (configured is primary-only).
-# The successor must use its actual background vigilance PID, not a shell PID.
+# Start vigilance and confirm readiness in the host context, outside any tool
+# sandbox: use its actual host background PID, not a sandbox or shell PID.
 # Login or >60 s startup: retain the old supervisor and use its alert route.
 set -eu
 if [ "${1:-}" = --help ]; then
@@ -78,7 +79,7 @@ else
     prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started before waiting for the previous primary to release its lock. Then read the stow result and current state, and keep every pending item."
   else
     printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
-    prompt="Take over as the captain's supervisor in $home. Read the complete handoff at $handoff and preserve all pending work and notification policy. Start the vigilance specified there in the background, verify it is running, then confirm readiness by running: $ready_command . Use the actual vigilance PID. Do not write readiness before watching. This is a supervisor relay, not a Firstmate primary session; do not run fm-session-start.sh."
+    prompt="Take over as the captain's supervisor in $home. Read the complete handoff at $handoff and preserve all pending work and notification policy. Start the vigilance specified there in the background in the host context outside any tool sandbox, verify it is running, then confirm readiness in that same host context by running: $ready_command . Use the actual vigilance PID. Do not write readiness before watching. This is a supervisor relay, not a Firstmate primary session; do not run fm-session-start.sh."
   fi
   [ "$model" = - ] || cmd+=("${m[@]}")
   [ "$effort" = - ] || cmd+=("${e[@]}")

@@ -22,7 +22,10 @@ Missing supervisor limits are disabled, and the primary's scalar fallback never 
 `relay-check --json --supervisor "$SUPERVISOR_HOME"` inspects the same hook payload without requesting a relay.
 
 When the hook requests a relay, follow the manual procedure above, using `relay --supervisor` from the outgoing supervisor's pane with its current harness, model, explicit effort, updated handoff path and actual vigilance PID.
-The successor confirms with `relay --ready` only after starting its own vigilance; the outgoing command verifies that PID is alive and different from its own before stopping the old vigilance and closing the old pane.
+Start vigilance and run `relay --ready` in the host context outside any tool sandbox, so the outgoing supervisor can see the actual host PID.
+The successor confirms only after starting its own vigilance; the outgoing command verifies that PID is alive and different from its own before stopping the old vigilance and closing the old pane.
 When startup needs attention, answer only authorized dialogs and resume the exact printed `--watch-supervisor` command; never launch another successor to retry.
 A login or a startup blocked for 60 seconds keeps the old supervisor alive and uses the notification policy in the handoff.
 This is an opt-in extension; installation alone changes neither the supervisor's files nor its hooks or running processes.
+
+Live acceptance with Claude automatic mode remains pending; see the [observed startup rejection and verification limits](tests/supervisor-live.md).
