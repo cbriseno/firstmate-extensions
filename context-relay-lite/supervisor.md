@@ -28,6 +28,6 @@ When startup needs attention, answer only authorized dialogs and resume the exac
 A login or a startup blocked for 60 seconds keeps the old supervisor alive and uses the notification policy in the handoff.
 This is an opt-in extension; installation alone changes neither the supervisor's files nor its hooks or running processes.
 
-Live acceptance with Claude automatic mode remains pending; see the [observed startup rejection and verification limits](tests/supervisor-live.md).
+Live acceptance with Claude automatic mode passed in an isolated laboratory on 2026-11-17; see the [live results and verification limits](tests/supervisor-live.md). Installed runtime and permanent hook activation are separate checks.
 
 The launch lock records its owner PID and process start in UTC. Waiting is bounded by `RELAY_LOCK_WAIT_SECONDS` (default 10); a timeout prints the owner and the manual removal command, to use only after verifying that owner has exited. Successful relay removes its start mark and launch record. The printed supervisor watch command carries the original vigilance start; retain that argument unchanged when resuming. Readiness wait remains 5 seconds per invocation (`RELAY_WAIT_SECONDS` can extend it); expiration keeps the old supervisor and the same successor.
