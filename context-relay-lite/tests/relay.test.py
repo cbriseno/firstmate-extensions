@@ -185,6 +185,19 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
         assert run.startswith('pane run new-pane') and harness in run and flag in run, run
         assert run.index('printf') < run.index('kill') < run.index('fm-session-start.sh'), run
         assert env['FAKE_PID'] in run and 'relay-start.' in run, run
+    assert not list((home / 'state').glob('relay-launch.*')), 'completed launches clean their records'
+    # An orphaned or live lock has a finite wait and prints the manual escape.
+    lock = home / 'state/relay-launch.lock'
+    lock.mkdir()
+    (lock / 'owner').write_text('999999999\nMon Nov 16 10:00:00 2026\n')
+    log.write_text('')
+    result = subprocess.run(command + ['codex', '-', '-'], env={**env, 'RELAY_LOCK_WAIT_SECONDS': '0'},
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1 and 'launch lock busy after 0s' in result.stderr
+    assert '999999999' in result.stderr and 'rm -rf --' in result.stderr
+    assert 'pane split' not in log.read_text()
+    (lock / 'owner').unlink()
+    lock.rmdir()
     env['FAKE_PID'] = '4244'
     log.write_text('')
     result = subprocess.run(command + ['codex', '-', '-'], env=env, capture_output=True, text=True, timeout=10)
@@ -259,12 +272,15 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     (home / 'config/relay-lite.json').write_text('{"threshold_tokens": 1}')
     result = subprocess.run(probe, input=payload, text=True, capture_output=True, env=env)
     assert json.loads(result.stdout)['state'] == 'below', 'primary scalar must not activate supervisor'
+    (fake / 'ps').unlink()  # Supervisor retirement uses real process identities and real signals.
     handoff = home / 'handoff.md'
     handoff.write_text('Pending supervision item\n')
     mark = home / 'state/relay-start.supervisor'
     with subprocess.Popen(['sleep', '60']) as old_vigilance, subprocess.Popen(['sleep', '60']) as new_vigilance:
+        old_start = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(old_vigilance.pid)],
+                                            env={**env, 'LC_ALL': 'C', 'TZ': 'UTC'}, text=True).rstrip('\n')
         watch = ['bash', str(here / 'relay'), '--watch-supervisor', str(home), 'new-pane',
-                 str(mark), str(handoff), str(old_vigilance.pid)]
+                 str(mark), str(handoff), str(old_vigilance.pid), old_start]
         try:
             for content in ('', 'started', 'watching 999999999', f'watching {old_vigilance.pid}'):
                 mark.write_text(content)
@@ -275,6 +291,18 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
             result = subprocess.run(['bash', str(here / 'relay'), '--ready', str(home), str(mark),
                                      str(new_vigilance.pid)], capture_output=True, text=True, env=env)
             assert result.returncode == 0, result.stderr
+            # A reused outgoing PID must never be signaled, even with a ready successor.
+            log.write_text('')
+            result = subprocess.run(watch[:-1] + ['different process start'],
+                                    capture_output=True, text=True, env=env, timeout=10)
+            assert result.returncode == 2 and 'identity changed' in result.stderr
+            assert old_vigilance.poll() is None and 'pane close' not in log.read_text()
+            # A reused successor PID also cannot authorize retirement.
+            ready_content = mark.read_text()
+            mark.write_text(f'watching {new_vigilance.pid}\ndifferent process start\n')
+            result = subprocess.run(watch, capture_output=True, text=True, env=env, timeout=10)
+            assert result.returncode == 1 and old_vigilance.poll() is None
+            mark.write_text(ready_content)
             log.write_text('')
             result = subprocess.run(watch, capture_output=True, text=True, env=env, timeout=10)
             assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result.stderr

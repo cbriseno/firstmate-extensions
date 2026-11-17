@@ -23,9 +23,11 @@ Missing supervisor limits are disabled, and the primary's scalar fallback never 
 
 When the hook requests a relay, follow the manual procedure above, using `relay --supervisor` from the outgoing supervisor's pane with its current harness, model, explicit effort, updated handoff path and actual vigilance PID.
 Start vigilance and run `relay --ready` in the host context outside any tool sandbox, so the outgoing supervisor can see the actual host PID.
-The successor confirms only after starting its own vigilance; the outgoing command verifies that PID is alive and different from its own before stopping the old vigilance and closing the old pane.
+The successor confirms only after starting its own vigilance; the outgoing command verifies that PID and its process start still match the readiness mark and differ from its own, then verifies its original vigilance PID and process start again before stopping the old vigilance and closing the old pane.
 When startup needs attention, answer only authorized dialogs and resume the exact printed `--watch-supervisor` command; never launch another successor to retry.
 A login or a startup blocked for 60 seconds keeps the old supervisor alive and uses the notification policy in the handoff.
 This is an opt-in extension; installation alone changes neither the supervisor's files nor its hooks or running processes.
 
 Live acceptance with Claude automatic mode remains pending; see the [observed startup rejection and verification limits](tests/supervisor-live.md).
+
+The launch lock records its owner PID and process start in UTC. Waiting is bounded by `RELAY_LOCK_WAIT_SECONDS` (default 10); a timeout prints the owner and the manual removal command, to use only after verifying that owner has exited. Successful relay removes its start mark and launch record. The printed supervisor watch command carries the original vigilance start; retain that argument unchanged when resuming. Readiness wait remains 5 seconds per invocation (`RELAY_WAIT_SECONDS` can extend it); expiration keeps the old supervisor and the same successor.
