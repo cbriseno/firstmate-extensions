@@ -18,14 +18,55 @@ from pathlib import Path
 LIMIT = 20 * 1024 * 1024
 BATCH = 32
 EVENTS = {
+    "ui.use": {"action": "enum", "target": "enum", "age": "count"},
+    "card.move": {"task":"id", "from_column":"enum", "to_column":"enum", "move_cause":"enum", "age":"count"},
+    "request.order": {"task":"id", "cursor":"id", "old_key":"count", "new_key":"count", "old_position":"count", "new_position":"count", "old_group":"enum", "new_group":"enum", "order_source":"enum", "age":"count",
+                      **{prefix + '_' + field: 'measure' for prefix in ('old', 'new') for field in ('x', 'y', 'width', 'height')}},
+    "card.render": {"duration_ms":"measure", "age":"count"},
+    "anim.start": {"animation":"enum", "duration_ms":"measure", "age":"count"},
+    "anim.end": {"animation":"enum", "duration_ms":"measure", "age":"count"},
+    "anim.cancel": {"animation":"enum", "duration_ms":"measure", "age":"count"},
+    "overlay.show": {"overlay":"enum", "visible_s":"measure", "response":"enum", "age":"count"},
+    "overlay.hide": {"overlay":"enum", "visible_s":"measure", "response":"enum", "age":"count"},
+    "layout": {"width":"measure", "height":"measure", "dpr":"ratio", "reduced":"enum", "browser":"enum", "age":"count"},
+    "reconcile.mismatch": {"task":"id", "from_column":"enum", "to_column":"enum", "age":"count"},
     "state.change": {"from": "enum", "to": "enum", "actor": "enum", "fields_missing": "names", "task": "id"},
-    "snapshot.read": {"tasks": "count", "parent_unresolved": "count", "visibility_missing": "count"},
+    "state.mismatch": {"worker_missing": "count", "awaiting_closure": "count"},
+    "snapshot.read": {"tasks": "count", "parent_unresolved": "count", "visibility_missing": "count", "duration_ms": "measure", "underway": "count", "awaiting_closure": "count", "needs_you": "count", "done": "count", "projects_received": "count", "projects_shown": "count"},
+    "snapshot.error": {"cause": "enum", "duration_ms": "measure", "streak": "count"},
+    "snapshot.concurrent_difference": {"tasks_before": "count", "tasks_after": "count"},
+    "board.start": {"cause": "enum"},
+    "board.stop": {"cause": "enum"},
+    "board.heartbeat": {},
     "ui.layout-shift": {"el": "name", "dx": "measure", "dy": "measure", "w_from": "measure", "w_to": "measure", "vw": "measure", "dpr": "measure"},
     "anon.measure": {"words": "count", "length": "length", "width_ratio": "ratio", "font": "enum", "lines_from": "count", "lines_to": "count"},
     "relay.preflight": {"check": "enum", "result": "enum", "reason": "enum", "version": "version", "revision": "revision"},
     "relay.attempt": {"result": "enum", "reason": "enum", "count": "count", "version": "version", "revision": "revision"},
 }
+FIRSTMATE_EVENTS = {
+    'hook.run': 'hook harness role session ms rc',
+    'session.link': 'task harness result reason',
+    'session.stage': 'stage ms',
+    'session.start': 'ms rc last_stage budget_s source harness session',
+    'context.relay': 'task result reason',
+    'wake.ack': 'kind age_s',
+    'work.snapshot': 'caller ms lock_ms result tasks',
+    'worker.procs': 'task harness procs zombies rss_mb',
+}
+TOKEN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,39}\Z')
 ENUMS = {
+    "action": {"open", "view", "search", "refresh", "select", "change", "export"},
+    "target": {"page", "board", "projects", "history", "task", "delivery", "settings", "space", "appearance", "diagnostics"},
+    "old_group": {"none", "now", "waiting", "paused", "done"},
+    "new_group": {"now", "waiting", "paused", "done"},
+    "order_source": {"unknown", "presentation", "status", "work.control", "fleet.entity:task.changed", "fleet.entity:task.presentation", "fleet.entity:task.review", "fleet.entity:task.completion", "fleet.entity:call.application", "fleet.entity:work.structure", "fleet.entity:work.control", "fleet.entity:work.aliases", "fleet.entity:task.dispatched", "fleet.entity:task.cleaned_up", "fleet.entity:call.opened", "fleet.entity:call.resolved"},
+    "from_column": {"needs", "now", "waiting", "paused", "done"},
+    "to_column": {"needs", "now", "waiting", "paused", "done"},
+    "move_cause": {"snapshot", "response", "optimistic"},
+    "animation": {"motion"}, "overlay": {"motion", "focus"},
+    "response": {"sent", "receipt", "processed", "none"},
+    "reduced": {"yes", "no"}, "browser": {"firefox", "edge", "chrome", "safari", "other"},
+    "cause": {"ok", "interpreter", "port", "error", "shutdown", "signal", "timeout", "missing-source", "parse", "busy"},
     "from": {"queued", "working", "paused", "finished", "blocked", "unknown"},
     "to": {"queued", "working", "paused", "finished", "blocked", "unknown"},
     "actor": {"user", "agent", "system", "unknown"},
@@ -88,6 +129,12 @@ class Logger:
             f.write(data)
         self.buffer.clear()
 
+def _files(directory):
+    """Event files of a component, oldest first; UI usage lives in `usage/`."""
+    directory = Path(directory)
+    return [folder / name for folder in (directory, directory / "usage")
+            for name in ("events.1.jsonl", "events.jsonl") if (folder / name).is_file()]
+
 def _version(x): return x if isinstance(x, str) and re.fullmatch(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9.-]{1,16})?", x) else "unknown"
 def _revision(x): return x if isinstance(x, str) and re.fullmatch(r"[0-9a-f]{7,40}", x) else "unknown"
 def _clean(key, kind, value, salt):
@@ -107,17 +154,15 @@ def export(components, downloads=None, preview=False):
     """Collect only known component event files; remap live ids with fresh salt."""
     salt, records, sources = secrets.token_bytes(32), [], []
     for component in components:
-        directory = root(component).resolve()
-        for name in ("events.jsonl", "events.1.jsonl"):
-            path = directory / name
-            if not path.is_file(): continue
+        for path in _files(root(component).resolve()):
             sources.append(path)
             for line in path.read_text(encoding="utf-8").splitlines():
                 try: item = json.loads(line)
                 except ValueError: continue
-                if item.get("c") != component or item.get("e") not in EVENTS: continue
+                if item.get("c") != component: continue
                 cleaned = _export_record(item, salt)
                 if cleaned is not None: records.append(cleaned)
+    records.sort(key=lambda r: r.get("t", ""))
     size = sum(p.stat().st_size for p in sources)
     stamps = [r.get("t", "") for r in records]
     result = f"{size} bytes, {min(stamps) if stamps else '-'}..{max(stamps) if stamps else '-'}, {len(records)} eventos, verificador: {'ok' if _verify(records) else 'falló'}"
@@ -139,6 +184,17 @@ def export(components, downloads=None, preview=False):
 
 def _export_record(item, salt):
     event = item.get("e")
+    if item.get("c") == "firstmate" and event in FIRSTMATE_EVENTS:
+        try: datetime.datetime.fromisoformat(item["t"].replace("Z", "+00:00"))
+        except (ValueError, KeyError, AttributeError): return None
+        result = {"t": item["t"], "c": "firstmate", "e": event, "v": "unknown", "r": "unknown"}
+        for key in FIRSTMATE_EVENTS[event].split():
+            value = item.get(key)
+            if key == "task" and isinstance(value, str) and re.fullmatch(r"live-[0-9a-f]{16}", value):
+                result[key] = "t-" + hmac.new(salt, value.encode(), hashlib.sha256).hexdigest()[:16]
+            elif key != "task" and (type(value) is int or isinstance(value, str) and TOKEN.fullmatch(value)):
+                result[key] = value
+        return result
     if event not in EVENTS or item.get("c") not in ("extensiones", "firstmate", "deck", "day-attendant"):
         return None
     stamp = item.get("t")
@@ -161,6 +217,18 @@ def _export_record(item, salt):
 
 def _verify(records):
     for r in records:
+        if r.get("c") == "firstmate" and r.get("e") in FIRSTMATE_EVENTS:
+            allowed = set(FIRSTMATE_EVENTS[r['e']].split())
+            if set(r) - ({"t", "c", "e", "v", "r"} | allowed): return False
+            if r.get('v') != 'unknown' or r.get('r') != 'unknown': return False
+            try: datetime.datetime.fromisoformat(r['t'].replace('Z', '+00:00'))
+            except (ValueError, KeyError, AttributeError): return False
+            for key in allowed & r.keys():
+                value = r[key]
+                if key == 'task':
+                    if not isinstance(value, str) or not re.fullmatch(r't-[0-9a-f]{16}', value): return False
+                elif not (type(value) is int or isinstance(value, str) and TOKEN.fullmatch(value)): return False
+            continue
         if r.get("e") not in EVENTS or r.get("c") not in ("extensiones", "firstmate", "deck", "day-attendant"):
             return False
         if set(r) - ({"t", "c", "e", "v", "r"} | set(EVENTS[r["e"]])): return False

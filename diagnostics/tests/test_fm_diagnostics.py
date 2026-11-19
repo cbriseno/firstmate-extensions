@@ -41,15 +41,71 @@ class DiagnosticsTest(unittest.TestCase):
                 payload = zipfile.ZipFile(archive).read("events.jsonl").decode()
                 self.assertTrue(all(secret not in payload for secret in canaries))
                 self.assertIn("t-", payload)
-                first_id = json.loads(payload.splitlines()[0]).get("task")
+                first_id = next(r["task"] for r in map(json.loads, payload.splitlines()) if "task" in r)
                 second_archive = d.export(["extensiones"], base / "out-second")
                 second_payload = zipfile.ZipFile(second_archive).read("events.jsonl").decode()
-                second_id = json.loads(second_payload.splitlines()[0]).get("task")
+                second_id = next(r["task"] for r in map(json.loads, second_payload.splitlines()) if "task" in r)
                 self.assertNotEqual(first_id, second_id)
             finally: d.root = old
             bad = base / "bad.zip"
             with zipfile.ZipFile(bad, "w") as z: z.writestr("events.jsonl", "not json\n")
             self.assertFalse(d._verify_zip(str(bad)))
+
+    def test_export_covers_firstmate_and_deck_schemas(self):
+        """Regla 21: the exporter is a superset of fm-diag.sh and the Deck schema."""
+        firstmate = {
+            "hook.run": {"hook": "pretool-cd", "harness": "claude", "role": "primary", "session": 7, "ms": 12, "rc": 0},
+            "session.link": {"task": "live-0123456789abcdef", "harness": "codex", "result": "bound", "reason": "transcript-linked"},
+            "context.relay": {"task": "live-0123456789abcdef", "result": "launched", "reason": "safe-point"},
+            "session.stage": {"stage": "bootstrap", "ms": 5},
+            "session.start": {"ms": 9, "rc": 0, "budget_s": 30, "source": "startup", "harness": "claude", "session": 3},
+            "wake.ack": {"kind": "signal", "age_s": 4},
+            "work.snapshot": {"caller": "fm_work.py", "ms": 3, "lock_ms": 0, "result": "ok", "tasks": 2},
+            "worker.procs": {"task": "live-0123456789abcdef", "harness": "claude", "procs": 3, "zombies": 0, "rss_mb": 40},
+        }
+        deck = {
+            "card.move": {"task": "live-0123456789abcdef", "from_column": "now", "to_column": "paused", "move_cause": "snapshot", "age": 3},
+            "request.order": {"task": "live-0123456789abcdef", "cursor": "live-fedcba9876543210", "old_key": 1, "new_key": 2,
+                              "old_position": 0, "new_position": 1, "old_group": "none", "new_group": "now",
+                              "order_source": "fleet.entity:task.presentation", "age": 1, "old_x": 1, "new_y": 2},
+            "card.render": {"duration_ms": 4, "age": 1},
+            "anim.start": {"animation": "motion", "duration_ms": 200, "age": 1},
+            "anim.end": {"animation": "motion", "duration_ms": 200, "age": 1},
+            "anim.cancel": {"animation": "motion", "duration_ms": 20, "age": 1},
+            "overlay.show": {"overlay": "focus", "visible_s": 0, "response": "none", "age": 1},
+            "overlay.hide": {"overlay": "motion", "visible_s": 2, "response": "sent", "age": 1},
+            "layout": {"width": 1440, "height": 900, "dpr": 2, "reduced": "no", "browser": "firefox", "age": 1},
+            "reconcile.mismatch": {"task": "live-0123456789abcdef", "from_column": "now", "to_column": "done", "age": 1},
+            "snapshot.read": {"tasks": 3, "duration_ms": 8, "underway": 1, "awaiting_closure": 0, "needs_you": 1, "done": 1, "projects_received": 2, "projects_shown": 2},
+            "snapshot.error": {"cause": "timeout", "duration_ms": 9, "streak": 2},
+            "snapshot.concurrent_difference": {"tasks_before": 1, "tasks_after": 2},
+            "state.mismatch": {"worker_missing": 1, "awaiting_closure": 0},
+            "board.start": {"cause": "ok"}, "board.stop": {"cause": "signal"}, "board.heartbeat": {},
+            "ui.use": {"action": "export", "target": "diagnostics", "age": 1},
+        }
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            def write(component, events, extra=()):
+                folder = base / "home" / component; folder.mkdir(parents=True)
+                lines = [dict(t="2026-11-19T00:00:%02d.000+00:00" % i, c=component, e=e, v="unknown", r="unknown", **f)
+                         for i, (e, f) in enumerate(events.items())]
+                (folder / "events.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines + list(extra)))
+            leak = {"t": "2026-11-19T00:01:00.000+00:00", "c": "firstmate", "e": "session.link", "v": "unknown", "r": "unknown",
+                    "task": "live-0123456789abcdef", "reason": "/private/path canary", "transcript": "/private/t.jsonl"}
+            write("firstmate", firstmate, [leak]); write("deck", deck)
+            old = d.root
+            d.root = lambda component: base / "home" / component
+            try:
+                archive = d.export(["firstmate", "deck"], base / "out")
+            finally: d.root = old
+            payload = zipfile.ZipFile(archive).read("events.jsonl").decode()
+            events = [json.loads(x) for x in payload.splitlines()]
+            self.assertEqual({e["e"] for e in events if e["c"] == "firstmate"}, set(firstmate))
+            self.assertEqual({e["e"] for e in events if e["c"] == "deck"}, set(deck))
+            self.assertEqual(len(events), len(firstmate) + len(deck) + 1)  # leak keeps only its allowed fields
+            self.assertNotIn("canary", payload); self.assertNotIn("\"transcript\"", payload); self.assertNotIn("private", payload)
+            self.assertNotIn("live-0123456789abcdef", payload)
+            self.assertEqual(events, sorted(events, key=lambda e: e["t"]))
 
     def test_rotation_and_cost(self):
         with tempfile.TemporaryDirectory() as td:
