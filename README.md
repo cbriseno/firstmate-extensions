@@ -58,8 +58,8 @@ A model change invalidates an earlier measurement.
 For integrations, `relay-check --json "$FIRSTMATE_HOME"` consumes the same hook payload on stdin and returns `relay-lite.check.v1` JSON with `role`, `harness`, `model`, `used_tokens`, `window_tokens`, `percent_used`, `threshold_tokens`, `threshold_percent`, `reached` (the triggered axes), `state` (`reached`, `below`, `unknown`, or `skipped`) and `reason`.
 Unknown numeric values are JSON null; a missing window sets `reason` to `window_unavailable` and state to `unknown` unless a token limit was reached.
 `FM_TASK_ID` selects worker; otherwise the checker only accepts a primary in its Firstmate home.
-Without `--json`, a reached limit exits 2 with an instruction on stderr and all other results exit 0, as required by the Stop hook; `stop_hook_active` is skipped.
-The worker instruction requests a safe handoff, and Firstmate owns hook registration, relaunch and notification to the primary.
+Without `--json`, a reached primary or supervisor limit exits 2 with an instruction on stderr and all other results exit 0, as required by the Stop hook; `stop_hook_active` is skipped.
+A worker in hook mode always exits 0 and prints nothing: Firstmate's integrated relay reads the same check with `--json` and delivers the handoff request through the worker's inbox, and Firstmate owns hook registration, relaunch and notification to the primary.
 The primary uses the existing `/relay` skill.
 Installation does not configure hooks; Codex asks once to trust a new hook.
 

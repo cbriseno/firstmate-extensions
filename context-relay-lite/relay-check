@@ -143,8 +143,9 @@ def main():
         detail = str(result['used_tokens']) + ' tokens'
         detail += (' of ' + str(result['window_tokens'])) if result['window_tokens'] else ' (window unknown)'
         if result['role'] == 'worker':
-            print(f'Context is {detail}: relay now. Finish the current operation safely, write a handoff note and ask the primary to relaunch this task with fm-control.sh --note-file.', file=sys.stderr)
-        elif result['role'] == 'supervisor':
+            # Firstmate's integrated relay reads this same check with --json and delivers the handoff request.
+            return 0
+        if result['role'] == 'supervisor':
             print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff, run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
         else:
             print(f'Context is {detail}: relay now (relay skill).', file=sys.stderr)

@@ -36,15 +36,25 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     # Exercise each independent axis through the hook, with no inferred window.
     transcript = home / 'session.jsonl'
     config = home / 'config/relay-lite.json'
-    def matrix_check(role, row, settings, prefix=(), **extra):
+    def matrix_check(role, row, settings, prefix=(), flags=(), **extra):
         config.write_text(json.dumps({'thresholds': settings}))
         transcript.write_text(''.join(json.dumps(item) + '\n' for item in (*prefix, row)))
         payload = {'transcript_path': str(transcript), 'cwd': str(home), **extra}
         test_env = env.copy()
         if role == 'worker':
             test_env['FM_TASK_ID'] = 'example'
-        return subprocess.run([sys.executable, str(here / 'relay-check'), str(home)],
+        return subprocess.run([sys.executable, str(here / 'relay-check'), *flags, str(home)],
                               input=json.dumps(payload), env=test_env, capture_output=True, text=True, timeout=10)
+
+    def reached(role, *args, **kwargs):
+        """True when the limit is reached: hook exit 2 for primary; --json state for a worker."""
+        if role == 'worker':
+            hook = matrix_check(role, *args, **kwargs)
+            assert hook.returncode == 0 and hook.stdout == '' and hook.stderr == '', hook
+            result = matrix_check(role, *args, flags=('--json',), **kwargs)
+            assert result.returncode == 0, result
+            return json.loads(result.stdout)['state'] == 'reached'
+        return matrix_check(role, *args, **kwargs).returncode == 2
 
     rows = {'codex': {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
         'last_token_usage': {'input_tokens': 75}, 'model_context_window': 100}}},
@@ -55,15 +65,15 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
                 settings = {r: {h: {'tokens': 0, 'percent': 0} for h in rows} for r in ('primary', 'worker')}
                 settings[role][harness][axis] = 70
                 result = matrix_check(role, rows[harness], settings)
+                extra = {}
                 if harness == 'claude' and axis == 'percent':
-                    assert result.returncode == 0, result.stderr  # no window in transcript
-                    result = matrix_check(role, rows[harness], settings,
-                                          context_window={'model': 'claude-test', 'tokens': 100})
-                    assert matrix_check(role, rows[harness], settings,
-                                        context_window={'model': 'other', 'tokens': 100}).returncode == 0
-                assert result.returncode == 2, (role, harness, axis, result.stderr)
+                    assert not reached(role, rows[harness], settings)  # no window in transcript
+                    assert not reached(role, rows[harness], settings,
+                                       context_window={'model': 'other', 'tokens': 100})
+                    extra = {'context_window': {'model': 'claude-test', 'tokens': 100}}
+                assert reached(role, rows[harness], settings, **extra), (role, harness, axis)
                 other = 'worker' if role == 'primary' else 'primary'
-                assert matrix_check(other, rows[harness], settings).returncode == 0
+                assert not reached(other, rows[harness], settings)
     settings = {'primary': {'codex': {'percent': 70, 'tokens': 0}}}
     # Native statusline evidence binds a measured window to this transcript/model.
     native = {'session_id': 'real-session', 'transcript_path': str(transcript),
@@ -71,14 +81,13 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
               'context_window': {'context_window_size': 100, 'used_percentage': 75}}
     limits = {'worker': {'claude': {'tokens': 0, 'percent': 0,
               'models': {'claude-test': {'tokens': 70}, 'different': {'tokens': 90}}}}}
-    assert matrix_check('worker', rows['claude'], limits, statusline=native).returncode == 2
+    assert reached('worker', rows['claude'], limits, statusline=native)
     limits['worker']['claude']['models']['claude-test'] = {'percent': 70}
-    assert matrix_check('worker', rows['claude'], limits, statusline=native).returncode == 2
+    assert reached('worker', rows['claude'], limits, statusline=native)
     for altered in ({'model': {'id': 'other'}}, {'transcript_path': '/other'}, {'session_id': None}):
-        assert matrix_check('worker', rows['claude'], limits,
-                            statusline={**native, **altered}).returncode == 0
+        assert not reached('worker', rows['claude'], limits, statusline={**native, **altered})
     unknown = {'type': 'assistant', 'message': {'model': 'uncalibrated', 'usage': {'input_tokens': 75}}}
-    assert matrix_check('worker', unknown, limits, statusline=native).returncode == 0
+    assert not reached('worker', unknown, limits, statusline=native)
     assert matrix_check('primary', rows['claude'], limits, statusline=native).returncode == 0
     absent = {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
         'last_token_usage': {'input_tokens': 75}}}}
