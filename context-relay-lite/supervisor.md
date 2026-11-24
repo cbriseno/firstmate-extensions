@@ -26,6 +26,15 @@ Start vigilance and run `relay --ready` in the host context outside any tool san
 The successor confirms only after starting its own vigilance; the outgoing command verifies that PID and its process start still match the readiness mark and differ from its own, then verifies its original vigilance PID and process start again before stopping the old vigilance and closing the old pane.
 When startup needs attention, answer only authorized dialogs and resume the exact printed `--watch-supervisor` command; never launch another successor to retry.
 A login or a startup blocked for 60 seconds keeps the old supervisor alive and uses the notification policy in the handoff.
+## Official overseer (Firstmate installations)
+
+When the supervisor directory was prepared by Firstmate's `fm-overseer.sh setup`, it holds `firstmate-home` (the Firstmate home it oversees) and loads the overseer contract natively. In that layout:
+
+- Set the limit in the Firstmate home's `config/overseer` as `relay_tokens=N` (a positive whole number; `0` disables). It overrides `thresholds.supervisor` and needs no `config/relay-lite.json` in the supervisor directory. A value that is not a whole number reports `unknown` instead of relaying. Firstmate's `fm-overseer.sh` must accept the `relay_tokens` key before you set it.
+- The successor prompt is written in the installation language (`FM_LANGUAGE`, else `config/language` of that home; `es` or `es-*` is Spanish, anything else English) and tells it to follow the contract its directory loads.
+- The handoff must hold only current state and be at most 4096 bytes; `relay --supervisor` refuses a larger one. The relay log line goes to `relay-history.md` beside the handoff, never into it.
+- The outgoing vigilance may be `-` or a PID that already exited (for example after a `RELAY` exit): the relay then signals nothing and still closes the old pane once the successor confirms.
+
 This is an opt-in extension; installation alone changes neither the supervisor's files nor its hooks or running processes.
 
 Live acceptance with Claude automatic mode passed in an isolated laboratory on 2026-11-17; see the [live results and verification limits](tests/supervisor-live.md). Installed runtime and permanent hook activation are separate checks.

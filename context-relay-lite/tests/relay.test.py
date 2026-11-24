@@ -317,9 +317,58 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
             assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result.stderr
             old_vigilance.wait(timeout=5)
             assert new_vigilance.poll() is None and not mark.exists()
-            assert 'Pending supervision item' in handoff.read_text() and 'successor vigilance PID' in handoff.read_text()
+            assert handoff.read_text() == 'Pending supervision item\n' and 'successor vigilance PID' in (home / 'relay-history.md').read_text()
         finally:
             if old_vigilance.poll() is None: old_vigilance.terminate()
             new_vigilance.terminate()
+    # U4: threshold from config/overseer of the home named by firstmate-home.
+    fm_home = home / 'fm'
+    (fm_home / 'config').mkdir(parents=True)
+    sup = home / 'sup'
+    sup.mkdir()
+    (sup / 'firstmate-home').write_text(str(fm_home) + '\n')
+    sup_payload = json.dumps({'cwd': str(sup), 'transcript_path': str(transcript)})
+    sup_probe = [sys.executable, str(here / 'relay-check'), '--json', '--supervisor', str(sup)]
+    def sup_state(overseer):
+        (fm_home / 'config/overseer').write_text(overseer)
+        out = subprocess.run(sup_probe, input=sup_payload, text=True, capture_output=True, env=env)
+        return json.loads(out.stdout)
+    assert sup_state('enabled=on\n')['state'] == 'below'
+    assert sup_state('enabled=on\nrelay_tokens=10\n')['state'] == 'reached'
+    assert sup_state('relay_tokens=99999999\n')['state'] == 'below'
+    assert sup_state('relay_tokens=bad\n')['state'] == 'unknown'
+    # U4: language, contract pointer, finished outgoing vigilance, short handoff, separate history.
+    sup_env = {**env, 'FAKE_STARTED': 'no', 'FAKE_PID': '7000'}
+    sup_handoff = sup / 'handoff.md'
+    sup_handoff.write_text('current state only\n')
+    for language, expected, absent in (('es-MX', 'Toma el relevo como supervisor', 'Take over'),
+                                       ('en', 'Take over as the captain', 'Toma el relevo')):
+        (fm_home / 'config/language').write_text(language + '\n')
+        log.write_text('')
+        for stale in (sup / 'state').glob('relay-*'):
+            stale.unlink()
+        result = subprocess.run(['bash', str(here / 'relay'), '--supervisor', str(sup), 'claude', 'm1', 'high',
+                                 str(sup_handoff), '999999999'], env=sup_env, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1 and 'this primary stays' in result.stderr, result.stderr
+        run = next(line for line in log.read_text().splitlines() if line.startswith('pane run ')).replace('\\', '')
+        assert expected in run and absent not in run and 'CLAUDE.md' in run, run
+    watch = next(line for line in result.stderr.splitlines() if '--watch-supervisor' in line)
+    assert watch.endswith(' gone'), watch
+    started = next((sup / 'state').glob('relay-start.*'))
+    with subprocess.Popen(['sleep', '60']) as successor:
+        result = subprocess.run(['bash', str(here / 'relay'), '--ready', str(sup), str(started), str(successor.pid)],
+                                capture_output=True, text=True, env=env)
+        assert result.returncode == 0, result.stderr
+        log.write_text('')
+        result = subprocess.run(['bash', '-c', watch], capture_output=True, text=True, env=sup_env, timeout=10)
+        assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result.stderr
+        successor.terminate()
+    assert sup_handoff.read_text() == 'current state only\n', 'handoff stays current state only'
+    assert 'successor vigilance PID' in (sup / 'relay-history.md').read_text()
+    sup_handoff.write_text('x' * 4097)
+    log.write_text('')
+    result = subprocess.run(['bash', str(here / 'relay'), '--supervisor', str(sup), 'claude', 'm1', 'high',
+                             str(sup_handoff), '-'], env=sup_env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 2 and '4096' in result.stderr and 'pane split' not in log.read_text()
 print('PASS: supervisor role, disabled defaults, startup denial retains old vigilance, confirmed successor closes old pane')
 print('PASS: threshold for both harnesses; startup mark before lock wait; dialogs retain primary; watch resumes the same pane')

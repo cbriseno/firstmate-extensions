@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Supervisor relay for Firstmate's overseer: limit from `relay_tokens` in the home's `config/overseer`, successor prompt in the installation language pointing at its contract, outgoing vigilance may already be finished, handoff capped at 4096 bytes with the relay log in `relay-history.md`.
+
 ## 0.1.0
 
 - Initial independent distribution of optional Firstmate extensions.

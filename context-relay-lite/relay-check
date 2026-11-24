@@ -55,6 +55,25 @@ def number(value):
     return None
 
 
+def overseer_tokens(home):
+    """Return the relay limit from config/overseer of the home named by HOME/firstmate-home.
+
+    No file or key: (False, None). Invalid or non-positive-integer value: (True, None).
+    """
+    try:
+        with open(os.path.join(home, 'firstmate-home')) as stream:
+            fm_home = stream.readline().strip()
+        config = os.environ.get('FM_CONFIG_OVERRIDE') or os.path.join(fm_home, 'config')
+        with open(os.path.join(config, 'overseer')) as stream:
+            for line in stream:
+                key, _, value = line.strip().partition('=')
+                if key == 'relay_tokens':
+                    return True, (int(value) if value.isdigit() else None)
+    except OSError:
+        pass
+    return False, None
+
+
 def evaluate(home, payload, supervisor=False):
     role = 'worker' if os.environ.get('FM_TASK_ID') else ('supervisor' if supervisor else 'primary')
     result = {'schema': 'relay-lite.check.v1', 'role': role, 'harness': None,
@@ -68,8 +87,13 @@ def evaluate(home, payload, supervisor=False):
         result.update(state='skipped', reason=f'outside_{role}_home')
         return result
     try:
-        with open(os.path.join(home, 'config/relay-lite.json')) as stream:
-            config = json.load(stream)
+        try:
+            with open(os.path.join(home, 'config/relay-lite.json')) as stream:
+                config = json.load(stream)
+        except OSError:
+            if role != 'supervisor':
+                raise
+            config = {}  # a supervisor directory may hold only firstmate-home
         harness, model, used, window = measurement(payload['transcript_path'])
         reported = payload.get('context_window')
         if not window and model and isinstance(reported, dict) and reported.get('model') == model:
@@ -90,6 +114,10 @@ def evaluate(home, payload, supervisor=False):
         models = thresholds.get('models', {})
         if model in models:
             thresholds = {**thresholds, **models[model]}
+        if role == 'supervisor':
+            found, tokens = overseer_tokens(home)
+            if found:  # config/overseer relay_tokens overrides the directory's relay-lite.json
+                thresholds = {**thresholds, 'tokens': tokens}
         limit = number(thresholds.get('tokens'))
         if 'tokens' not in thresholds and role == 'primary':
             try:
@@ -146,7 +174,7 @@ def main():
             # Firstmate's integrated relay reads this same check with --json and delivers the handoff request.
             return 0
         if result['role'] == 'supervisor':
-            print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff, run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
+            print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff (current state only, at most 4096 bytes), run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
         else:
             print(f'Context is {detail}: relay now (relay skill).', file=sys.stderr)
         return 2
