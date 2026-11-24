@@ -20,7 +20,7 @@
       "adaptation": "restricted-firstmate-adapter-v1: static stage names; no unsupported command references"
     },
     "templates/plan-template.md": {
-      "sha256": "2051f75a3623b84be35c614f6d28b3b3c4a057f01dea337d48cdea40b016e432",
+      "sha256": "8142db7799104b36f17cdaab3d5ab1b6338f0de87e7dcb987a3a47b731801fa4",
       "upstream_path": "templates/plan-template.md",
       "upstream_sha256": "dfba43da2b2a207ff8c177a0fba03af074fd45e261696b4b64172041fad2e992",
       "adaptation": "restricted-firstmate-adapter-v1: static stage names; no unsupported command references"
