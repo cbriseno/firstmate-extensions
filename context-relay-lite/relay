@@ -3,7 +3,7 @@
 # 'configured' reads config/primary-effort for an automatic primary relay)
 # relay --watch FIRSTMATE_HOME NEW_PANE START_FILE
 # Run after /stow. The successor's first foreground command writes START_FILE
-# before waiting for the old primary's process/lock. Only that mark permits
+# before waiting for the session lock's live owner (fm-lock.sh wait-release). Only that mark permits
 # closing this pane; Herdr working/done alone can describe a startup dialog.
 # An unstarted successor returns 1 after RELAY_WAIT_SECONDS (default 5), with
 # its screen and the exact --watch command. The outgoing primary must read and
@@ -123,9 +123,17 @@ else
   else
     started=$(mktemp "$home/state/relay-start.XXXXXX")
     if [ "$supervisor" = 0 ]; then
-      printf -v start_command 'printf started > %q && while kill -0 %q 2>/dev/null; do sleep 1; done && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started" "$old"
+      # Wait for the lock owner that state/.lock records, not for the pane's foreground
+      # process: that pid can differ from the harness holding the lock, so a wait on
+      # it returns at once and session start then refuses. A Firstmate without
+      # fm-lock.sh wait-release keeps the previous wait on the outgoing pid.
+      if grep -q wait-release "$home/bin/fm-lock.sh" 2>/dev/null; then
+        printf -v start_command 'printf started > %q && bin/fm-lock.sh wait-release && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started"
+      else
+        printf -v start_command 'printf started > %q && while kill -0 %q 2>/dev/null; do sleep 1; done && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started" "$old"
+      fi
       printf -v start_command '(cd %q && %s)' "$home" "$start_command"
-      prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started before waiting for the previous primary to release its lock. Then read the stow result and current state, and keep every pending item."
+      prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started, then waits for the live owner recorded in the session lock to release it. If it exits with a lock owner and a safe recovery, report that owner and recovery to the captain through the configured route; never delete state/.lock while that owner is live, and do not start the session until it exits. Then read the stow result and current state, and keep every pending item."
     else
       printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
       language=${FM_LANGUAGE:-}

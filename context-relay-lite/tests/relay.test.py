@@ -175,6 +175,10 @@ elif command == 'get':
     print(json.dumps({'result': {'pane': {'agent': os.environ['FAKE_AGENT'], 'agent_status': os.environ['FAKE_STATUS']}}}))
 elif command == 'read':
     print(Path(os.environ['FAKE_SCREEN']).read_text())
+elif command == 'run' and os.environ.get('HERDR_RUN_FILE'):
+    Path(os.environ['HERDR_RUN_FILE']).write_text(sys.argv[4])
+    if os.environ['FAKE_STARTED'] == 'yes':
+        next(Path(os.environ['RELAY_HOME']).glob('state/relay-start.*')).write_text('started')
 elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     next(Path(os.environ['RELAY_HOME']).glob('state/relay-start.*')).write_text('started')
 ''')
@@ -192,9 +196,75 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
         info, split, run, close = log.read_text().splitlines()
         assert split.startswith('pane split old-pane') and close == 'pane close old-pane', log.read_text()
         assert run.startswith('pane run new-pane') and harness in run and flag in run, run
+        # Without Firstmate's wait-release the previous wait on the outgoing pid remains.
         assert run.index('printf') < run.index('kill') < run.index('fm-session-start.sh'), run
         assert env['FAKE_PID'] in run and 'relay-start.' in run, run
     assert not list((home / 'state').glob('relay-launch.*')), 'completed launches clean their records'
+
+    # U-D / issue 13: the successor waits for the live owner the session lock records,
+    # not for the pane's foreground pid (here a pid that is already gone).
+    import re, shlex, time
+    (home / 'bin/fm-lock.sh').write_text("""#!/usr/bin/env bash
+# fake with wait-release: owner is live while state/owner-live exists
+[ "$1" = wait-release ] || exit 2
+echo "$$" >> "$RELAY_HOME/state/wait-calls"
+while [ -e "$RELAY_HOME/state/owner-live" ]; do
+  if [ -e "$RELAY_HOME/state/wait-timeout" ]; then
+    echo 'lock owner: pid 123 (claude), still a live harness' >&2; echo 'safe recovery: never delete state/.lock while live' >&2; exit 1
+  fi
+  sleep 0.1
+done
+""")
+    (home / 'bin/fm-session-start.sh').write_text('#!/usr/bin/env bash\necho started-session >> "$RELAY_HOME/state/session-starts"\n')
+    for name in ('fm-lock.sh', 'fm-session-start.sh'): (home / 'bin' / name).chmod(0o755)
+    run_file = home / 'run-command'
+    env.update(FAKE_PID='99999999', HERDR_RUN_FILE=str(run_file), FAKE_AGENT='claude',
+               FAKE_SCREEN=str(here / 'tests/startup-dialogs/claude.txt'))
+    log.write_text('')
+    result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    pane_command = shlex.split(run_file.read_text())
+    prompt = pane_command[-1]
+    start_command = re.search(r'`(.*)`', prompt, re.S).group(1)
+    assert 'fm-lock.sh wait-release' in start_command and 'kill -0' not in start_command, start_command
+    assert 'state/.lock' in prompt and 'captain' in prompt, 'the successor is told what to do with a live owner'
+    state = home / 'state'
+    wait_calls, starts, owner = state / 'wait-calls', state / 'session-starts', state / 'owner-live'
+    for scenario in ('owner exits', 'owner stays live'):
+        wait_calls.unlink(missing_ok=True); starts.unlink(missing_ok=True)
+        owner.write_text('live')
+        (state / 'wait-timeout').unlink(missing_ok=True)
+        if scenario == 'owner stays live':
+            (state / 'wait-timeout').write_text('1')
+        successor = subprocess.Popen(['bash', '-c', start_command], env=env, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True)
+        for _ in range(30):
+            if wait_calls.exists(): break
+            time.sleep(0.1)
+        if scenario == 'owner exits':
+            time.sleep(0.5)
+            assert successor.poll() is None and not starts.exists(), 'must keep waiting while the real owner is live'
+            owner.unlink()
+            _, error = successor.communicate(timeout=10)
+            assert successor.returncode == 0 and starts.read_text() == 'started-session\n', error
+        else:
+            _, error = successor.communicate(timeout=10)
+            assert successor.returncode == 1 and not starts.exists(), 'a live owner at timeout never starts the session'
+            assert 'safe recovery' in error and 'pid 123' in error, error
+        owner.unlink(missing_ok=True)
+        (state / 'wait-timeout').unlink(missing_ok=True)
+    # A Firstmate without wait-release keeps the previous wait on the outgoing pid.
+    (home / 'bin/fm-lock.sh').write_text('#!/usr/bin/env bash\necho acquire\n')
+    for mark in state.glob('relay-start.*'): mark.unlink()
+    for record in state.glob('relay-launch.*'): record.unlink()
+    result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    legacy = re.search(r'`(.*)`', shlex.split(run_file.read_text())[-1], re.S).group(1)
+    assert 'wait-release' not in legacy and 'kill -0 99999999' in legacy, legacy
+    for name in ('fm-lock.sh', 'fm-session-start.sh'): (home / 'bin' / name).unlink()
+    del env['HERDR_RUN_FILE']
+    env['FAKE_PID'] = '4300'
+    state.joinpath('wait-calls').unlink(missing_ok=True); starts.unlink(missing_ok=True)
     # An orphaned or live lock has a finite wait and prints the manual escape.
     lock = home / 'state/relay-launch.lock'
     lock.mkdir()
