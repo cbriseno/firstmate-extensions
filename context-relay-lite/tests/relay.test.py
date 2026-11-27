@@ -358,6 +358,7 @@ done
     result = subprocess.run(probe, input=payload, text=True, capture_output=True, env=env)
     assert json.loads(result.stdout)['state'] == 'below', 'primary scalar must not activate supervisor'
     (fake / 'ps').unlink()  # Supervisor retirement uses real process identities and real signals.
+    env['RELAY_WAIT_SECONDS'] = '3'
     handoff = home / 'handoff.md'
     handoff.write_text('Pending supervision item\n')
     mark = home / 'state/relay-start.supervisor'
@@ -395,12 +396,15 @@ done
             result = subprocess.run(watch, capture_output=True, text=True,
                                     env={**env, 'FAKE_REJECT_CLOSE': '19'}, timeout=10)
             assert result.returncode == 19 and old_vigilance.poll() is None and new_vigilance.poll() is None
+            assert [line for line in log.read_text().splitlines() if line.startswith('pane close ')] == [
+                'pane close old-pane --session test-relay']
             assert snapshot == (mark.read_bytes(), record.read_bytes())
             assert not (home / 'relay-history.md').exists()
             log.write_text('')
             result = subprocess.run(watch, capture_output=True, text=True, env=env, timeout=10)
-            assert result.returncode == 0 and log.read_text().splitlines().count(
-                'pane close old-pane --session test-relay') == 1, result.stderr
+            assert result.returncode == 0, result.stderr
+            assert [line for line in log.read_text().splitlines() if line.startswith('pane close ')] == [
+                'pane close old-pane --session test-relay']
             assert not record.exists()
             old_vigilance.wait(timeout=5)
             assert new_vigilance.poll() is None and not mark.exists()
@@ -448,8 +452,9 @@ done
         assert result.returncode == 0, result.stderr
         log.write_text('')
         result = subprocess.run(['bash', '-c', watch], capture_output=True, text=True, env=sup_env, timeout=10)
-        assert result.returncode == 0 and log.read_text().splitlines().count(
-            'pane close old-pane --session test-relay') == 1, result.stderr
+        assert result.returncode == 0, result.stderr
+        assert [line for line in log.read_text().splitlines() if line.startswith('pane close ')] == [
+            'pane close old-pane --session test-relay']
         successor.terminate()
     assert sup_handoff.read_text() == 'current state only\n', 'handoff stays current state only'
     assert 'successor vigilance PID' in (sup / 'relay-history.md').read_text()

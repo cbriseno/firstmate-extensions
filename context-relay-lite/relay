@@ -167,20 +167,14 @@ else
   rmdir -- "$launch_lock"
   trap - EXIT HUP INT TERM
 fi
-for ((i=0; i<${RELAY_WAIT_SECONDS:-5}; i++)); do
+if [ "$supervisor" = 1 ]; then
+  result=0
+  python3 "$(dirname -- "$0")/relay-supervisor.py" "${RELAY_WAIT_SECONDS:-5}" \
+    "$pane" "$new" "$started" "$handoff" "$old_vigilance" "$old_start" || result=$?
+  [ "$result" = 75 ] || exit "$result"
+fi
+for ((i=0; supervisor == 0 && i<${RELAY_WAIT_SECONDS:-5}; i++)); do
   ready=$(head -n 1 "$started")
-  if [ "$supervisor" = 1 ]; then
-    result=75
-    case "$ready" in
-      watching\ *)
-        result=0
-        python3 "$(dirname -- "$0")/relay-supervisor.py" "$pane" "$new" "$started" "$handoff" \
-          "$old_vigilance" "$old_start" || result=$?
-        ;;
-    esac
-    [ "$result" = 75 ] || exit "$result"
-    ready=
-  fi
   if [ "$ready" = started ]; then
     for candidate in "$home"/state/relay-launch.*; do
       [ -f "$candidate" ] || continue

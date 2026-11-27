@@ -10,12 +10,20 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 
 
-def process_table():
+def remaining(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError("supervisor observation window expired")
+    return seconds
+
+
+def process_table(timeout=None):
     output = subprocess.check_output(
         ["ps", "-A", "-o", "pid=,ppid=,stat=,lstart="],
-        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, text=True,
+        env={**os.environ, "LC_ALL": "C", "TZ": "UTC"}, text=True, timeout=timeout,
     )
     processes = {}
     for line in output.splitlines():
@@ -33,9 +41,10 @@ def belongs(processes, pid, shell):
     return False
 
 
-def pane_shell(session, pane):
+def pane_shell(session, pane, deadline):
     result = subprocess.check_output(
         ["herdr", "pane", "process-info", "--pane", pane, "--session", session], text=True,
+        timeout=remaining(deadline),
     )
     info = json.loads(result)["result"]["process_info"]
     return int(info["shell_pid"]) if info["pane_id"] == pane else 0
@@ -89,7 +98,7 @@ def close(session, outgoing, incoming, marker, handoff, vigilance, outgoing_pid,
     return 0
 
 
-def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start):
+def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *, deadline):
     mark = Path(marker)
     ready, stamp = mark.read_text().splitlines()
     prefix, pid_text = ready.split()
@@ -112,9 +121,9 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start):
         if record.read_text().splitlines() != [incoming, marker, outgoing_start]:
             return 75
 
-    incoming_shell = pane_shell(session, incoming)
-    outgoing_shell = pane_shell(session, outgoing)
-    processes = process_table()
+    incoming_shell = pane_shell(session, incoming, deadline)
+    outgoing_shell = pane_shell(session, outgoing, deadline)
+    processes = process_table(remaining(deadline))
     if not belongs(processes, os.getpid(), outgoing_shell):
         return 75
     first = processes.get(first_pid)
@@ -132,6 +141,7 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start):
     if state is not None and (watch_owner(state) != active or
                               (state / "session").read_text().strip() != endpoint):
         return 75
+    remaining(deadline)
     return subprocess.call(
         [sys.executable, __file__, "close", session, outgoing, incoming, marker,
          handoff, str(active), outgoing_pid, outgoing_start],
@@ -139,11 +149,21 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start):
     )
 
 
+def watch(seconds, *args):
+    deadline = time.monotonic() + int(seconds)
+    while time.monotonic() < deadline:
+        try:
+            result = observe(*args, deadline=deadline)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            result = 75
+        if result != 75:
+            return result
+        time.sleep(max(0, min(1, deadline - time.monotonic())))
+    return 75
+
+
 if __name__ == "__main__":
     args = sys.argv[1:]
     if args[0] == "close":
         sys.exit(close(*args[1:]))
-    try:
-        sys.exit(observe(*args))
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError):
-        sys.exit(75)
+    sys.exit(watch(*args))

@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 RELAY = Path(__file__).resolve().parents[1] / "relay"
@@ -20,7 +21,7 @@ with open(sys.argv[1], 'w') as lock:
     print('ready', flush=True)
     sys.stdin.read()
 """
-HERDR = """import json, os, sys
+HERDR = """import json, os, sys, time
 from pathlib import Path
 
 command, target = sys.argv[2:4]
@@ -29,6 +30,10 @@ session = (sys.argv[sys.argv.index('--session') + 1] if '--session' in sys.argv
 layout = json.loads(os.environ['TEST_PANES'])
 if command == 'process-info':
     pane = sys.argv[4]
+    if os.environ.get('TEST_QUERY_DELAY'):
+        with open(os.environ['TEST_QUERIES'], 'a') as log:
+            log.write(pane + '\\n')
+        time.sleep(float(os.environ['TEST_QUERY_DELAY']))
     info = dict(pane_id=pane, shell_pid=layout[session][pane])
     print(json.dumps(dict(result=dict(process_info=info))))
 elif command == 'close':
@@ -54,6 +59,7 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
     fake.write_text(f"#!{sys.executable}\n{HERDR}")
     fake.chmod(0o755)
     closes = scratch / "closes"
+    queries = scratch / "queries"
     watchers = {}
     for name in ("pc", "thinkpad"):
         watch_dir = scratch / name / "state/overseer"
@@ -79,7 +85,7 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
                "HERDR_PANE_ID": "w1:p1", "HERDR_SESSION": name,
                "FM_HOME": str(house), "FM_STATE_OVERRIDE": str(house / "state"),
                "IMPLICIT_HERDR_SESSION": other, "TEST_PANES": json.dumps(layout),
-               "TEST_CLOSES": str(closes), "RELAY_WAIT_SECONDS": "1",
+               "TEST_CLOSES": str(closes), "RELAY_WAIT_SECONDS": "3",
                "LC_ALL": "C", "TZ": "UTC"}
         command = [str(RELAY), "--watch-supervisor", str(supervisor), "w1:p2",
                    str(mark), str(handoff), "-", "gone"]
@@ -129,9 +135,29 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
         assert snapshot == (mark.read_bytes(), record.read_bytes())
         assert history.read_bytes() == prior_history
         assert watchers[name].poll() is None and watchers[other].poll() is None
+
+        if name == "pc":
+            # Each call fits alone, but the pair exceeds the shared four-second window.
+            closes.write_text("")
+            queries.write_text("")
+            start = time.monotonic()
+            result = subprocess.run(
+                command, capture_output=True, text=True, timeout=9,
+                env={**env, "RELAY_WAIT_SECONDS": "4", "TEST_QUERY_DELAY": "2.5",
+                     "TEST_QUERIES": str(queries)},
+            )
+            elapsed = time.monotonic() - start
+            print(f"Shared observation window: {elapsed:.3f}s, result {result.returncode}", flush=True)
+            assert queries.read_text().splitlines() == ["w1:p2", "w1:p1"]
+            assert result.returncode == 1 and elapsed < 5.5 and not closes.read_text(), result
+            assert '--watch-supervisor' in result.stderr and str(mark) in result.stderr
+            assert snapshot == (mark.read_bytes(), record.read_bytes())
+            assert history.read_bytes() == prior_history
+            assert watchers[name].poll() is None and watchers[other].poll() is None
+
         closes.write_text("")
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=12)
         assert result.returncode == 0 and closes.read_text() == f"{name}:w1:p1\n", (name, result)
         assert not mark.exists() and not record.exists()
         assert history.read_text().count(f"PID {watchers[name].pid} confirmed") == 2
-print("PASS: supervisor rearm, foreign vigilance, rejected close and retry in both Herdr sessions")
+print("PASS: supervisor rearm, shared observation window, rejected close and retry in both Herdr sessions")
