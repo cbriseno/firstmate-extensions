@@ -170,24 +170,18 @@ fi
 for ((i=0; i<${RELAY_WAIT_SECONDS:-5}; i++)); do
   ready=$(head -n 1 "$started")
   if [ "$supervisor" = 1 ]; then
-    vigilance=${ready#watching }
-    case "$vigilance" in ''|*[!0-9]*|0|1) ready= ;;
-      *) vigilance_start=$(sed -n '2p' "$started")
-         same_process "$vigilance" "$vigilance_start" && ready=started || ready= ;;
+    result=75
+    case "$ready" in
+      watching\ *)
+        result=0
+        python3 "$(dirname -- "$0")/relay-supervisor.py" "$pane" "$new" "$started" "$handoff" \
+          "$old_vigilance" "$old_start" || result=$?
+        ;;
     esac
+    [ "$result" = 75 ] || exit "$result"
+    ready=
   fi
   if [ "$ready" = started ]; then
-    if [ "$supervisor" = 1 ]; then
-      if [ "$old_start" != gone ]; then
-        [ "$vigilance" != "$old_vigilance" ] || { echo 'relay: successor reused old vigilance' >&2; exit 2; }
-        if ! same_process "$old_vigilance" "$old_start"; then
-          echo 'relay: outgoing vigilance identity changed; retaining this pane without signaling that PID' >&2
-          exit 2
-        fi
-        kill "$old_vigilance"
-      fi
-      printf 'Supervisor relay %s: %s -> %s; successor vigilance PID %s confirmed.\n' "$(date -u +%FT%TZ)" "$pane" "$new" "$vigilance" >> "$(dirname -- "$handoff")/relay-history.md"
-    fi
     for candidate in "$home"/state/relay-launch.*; do
       [ -f "$candidate" ] || continue
       [ "$(sed -n '2p' "$candidate")" != "$started" ] || rm -f -- "$candidate"

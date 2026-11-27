@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Exercise supervisor readiness and close with two independent Herdr sessions."""
+
+import base64
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+RELAY = Path(__file__).resolve().parents[1] / "relay"
+WATCH = """import fcntl, os, sys
+with open(sys.argv[1], 'w') as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    lock.write(f'{os.getpid()}\\nsession-watch\\n')
+    lock.flush()
+    print('ready', flush=True)
+    sys.stdin.read()
+"""
+HERDR = """import json, os, sys
+from pathlib import Path
+
+command, target = sys.argv[2:4]
+session = (sys.argv[sys.argv.index('--session') + 1] if '--session' in sys.argv
+           else os.environ['IMPLICIT_HERDR_SESSION'])
+layout = json.loads(os.environ['TEST_PANES'])
+if command == 'process-info':
+    pane = sys.argv[4]
+    info = dict(pane_id=pane, shell_pid=layout[session][pane])
+    print(json.dumps(dict(result=dict(process_info=info))))
+elif command == 'close':
+    with open(os.environ['TEST_CLOSES'], 'a') as log:
+        log.write(f'{session}:{target}\\n')
+    sys.exit(int(os.environ.get('TEST_REJECT', '0')))
+"""
+
+
+def start_watch(stack, path):
+    process = stack.enter_context(subprocess.Popen(
+        [sys.executable, "-c", WATCH, str(path)], stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, text=True,
+    ))
+    stack.callback(lambda: process.stdin.close() if not process.stdin.closed else None)
+    assert process.stdout.readline().strip() == "ready"
+    return process
+
+
+with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack() as stack:
+    scratch = Path(tmp)
+    fake = scratch / "herdr"
+    fake.write_text(f"#!{sys.executable}\n{HERDR}")
+    fake.chmod(0o755)
+    closes = scratch / "closes"
+    watchers = {}
+    for name in ("pc", "thinkpad"):
+        watch_dir = scratch / name / "state/overseer"
+        watch_dir.mkdir(parents=True)
+        (watch_dir / "session").write_text(f"herdr {name}:w1:p2\n")
+        (watch_dir / "handoff.md").write_text("pending event\n")
+        watchers[name] = start_watch(stack, watch_dir / "watch.lock")
+
+    layout = {name: {"w1:p1": os.getpid(), "w1:p2": watch.pid}
+              for name, watch in watchers.items()}
+    for name, other in (("pc", "thinkpad"), ("thinkpad", "pc")):
+        house = scratch / name
+        supervisor = house / "supervisor"
+        state = supervisor / "state"
+        state.mkdir(parents=True)
+        (supervisor / "firstmate-home").write_text(f"{house}\n")
+        handoff = house / "state/overseer/handoff.md"
+        history = handoff.with_name("relay-history.md")
+        mark = state / "relay-start.rearm"
+        identity = base64.urlsafe_b64encode(b"w1:p1\x001\x00-\x00unknown").decode().rstrip("=")
+        record = state / f"relay-launch.{identity}"
+        env = {**os.environ, "PATH": f"{scratch}:{os.environ['PATH']}",
+               "HERDR_PANE_ID": "w1:p1", "HERDR_SESSION": name,
+               "FM_HOME": str(house), "FM_STATE_OVERRIDE": str(house / "state"),
+               "IMPLICIT_HERDR_SESSION": other, "TEST_PANES": json.dumps(layout),
+               "TEST_CLOSES": str(closes), "RELAY_WAIT_SECONDS": "1",
+               "LC_ALL": "C", "TZ": "UTC"}
+        command = [str(RELAY), "--watch-supervisor", str(supervisor), "w1:p2",
+                   str(mark), str(handoff), "-", "gone"]
+
+        def invoke(pid, reject=0):
+            closes.write_text("")
+            mark.touch()
+            record.write_text(f"w1:p2\n{mark}\ngone\n")
+            readiness = subprocess.run([str(RELAY), "--ready", str(supervisor), str(mark), str(pid)],
+                                       env=env, capture_output=True, text=True, timeout=12)
+            assert readiness.returncode == 0, readiness
+            snapshot = (mark.read_bytes(), record.read_bytes())
+            result = subprocess.run(command, env={**env, "TEST_REJECT": str(reject)},
+                                    capture_output=True, text=True, timeout=12)
+            if result.returncode:
+                assert snapshot == (mark.read_bytes(), record.read_bytes()), result
+            return result
+
+        # A matching PID and start time alone cannot authorize a close.
+        result = invoke(watchers[other].pid)
+        assert result.returncode and not closes.read_text(), (name, "foreign first watch", result)
+        assert not history.exists()
+
+        # A live, local first watch must still work with the other session selected implicitly.
+        result = invoke(watchers[name].pid)
+        assert result.returncode == 0 and closes.read_text() == f"{name}:w1:p1\n", (name, result)
+        assert not mark.exists() and not record.exists()
+        prior_history = history.read_bytes()
+
+        # The first watcher is gone, but the official lock belongs to the same successor.
+        with subprocess.Popen(["sleep", "30"]) as initial:
+            mark.touch()
+            subprocess.run([str(RELAY), "--ready", str(supervisor), str(mark), str(initial.pid)],
+                           env=env, check=True, timeout=12)
+            initial.terminate()
+        record.write_text(f"w1:p2\n{mark}\ngone\n")
+        snapshot = mark.read_bytes(), record.read_bytes()
+        closes.write_text("")
+        wrong_pane = {**layout, name: {**layout[name], "w1:p2": watchers[other].pid}}
+        result = subprocess.run(command, env={**env, "TEST_PANES": json.dumps(wrong_pane)},
+                                capture_output=True, text=True, timeout=12)
+        assert result.returncode and not closes.read_text(), (name, "foreign rearm", result)
+        assert snapshot == (mark.read_bytes(), record.read_bytes())
+        result = subprocess.run(command, env={**env, "TEST_REJECT": "19"},
+                                capture_output=True, text=True, timeout=12)
+        assert result.returncode == 19 and closes.read_text() == f"{name}:w1:p1\n", (name, result)
+        assert snapshot == (mark.read_bytes(), record.read_bytes())
+        assert history.read_bytes() == prior_history
+        assert watchers[name].poll() is None and watchers[other].poll() is None
+        closes.write_text("")
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=12)
+        assert result.returncode == 0 and closes.read_text() == f"{name}:w1:p1\n", (name, result)
+        assert not mark.exists() and not record.exists()
+        assert history.read_text().count(f"PID {watchers[name].pid} confirmed") == 2
+print("PASS: supervisor rearm, foreign vigilance, rejected close and retry in both Herdr sessions")

@@ -170,7 +170,12 @@ command = sys.argv[2]
 if command == 'split':
     print(json.dumps({'result': {'pane': {'pane_id': 'new-pane'}}}))
 elif command == 'process-info':
-    print(json.dumps({'result': {'process_info': {'foreground_processes': [{'pid': int(os.environ.get('FAKE_PID', '4242'))}]}}}))
+    print(json.dumps({'result': {'process_info': {
+        'pane_id': sys.argv[4], 'shell_pid': int(os.environ['FAKE_SHELL_PID']),
+        'foreground_processes': [{'pid': int(os.environ.get('FAKE_PID', '4242'))}],
+    }}}))
+elif command == 'close' and os.environ.get('FAKE_REJECT_CLOSE'):
+    sys.exit(int(os.environ['FAKE_REJECT_CLOSE']))
 elif command == 'get':
     print(json.dumps({'result': {'pane': {'agent': os.environ['FAKE_AGENT'], 'agent_status': os.environ['FAKE_STATUS']}}}))
 elif command == 'read':
@@ -185,7 +190,8 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     (fake / 'herdr').chmod(0o755)
     env.update(PATH=f'{fake}:{env["PATH"]}', HERDR_PANE_ID='old-pane', HERDR_LOG=str(log),
                FAKE_STATUS='working', RELAY_WAIT_SECONDS='1', RELAY_HOME=str(home), FAKE_STARTED='yes',
-               FAKE_START='Mon Nov 16 11:00:00 2026', PYTHONPATH=str(fake))
+               FAKE_START='Mon Nov 16 11:00:00 2026', PYTHONPATH=str(fake),
+               FAKE_SHELL_PID=str(os.getpid()), HERDR_SESSION='test-relay')
     command = ['bash', str(here / 'relay'), str(home)]
     for index, (harness, flag) in enumerate((('claude', '--effort high'), ('codex', '--no-daemon -m m1 -c model_reasoning_effort=high'))):
         env['FAKE_PID'] = str(4242 + index)
@@ -382,9 +388,20 @@ done
             result = subprocess.run(watch, capture_output=True, text=True, env=env, timeout=10)
             assert result.returncode == 1 and old_vigilance.poll() is None
             mark.write_text(ready_content)
+            record = mark.with_name('relay-launch.direct')
+            record.write_text(f'new-pane\n{mark}\n{old_start}\n')
+            snapshot = mark.read_bytes(), record.read_bytes()
+            log.write_text('')
+            result = subprocess.run(watch, capture_output=True, text=True,
+                                    env={**env, 'FAKE_REJECT_CLOSE': '19'}, timeout=10)
+            assert result.returncode == 19 and old_vigilance.poll() is None and new_vigilance.poll() is None
+            assert snapshot == (mark.read_bytes(), record.read_bytes())
+            assert not (home / 'relay-history.md').exists()
             log.write_text('')
             result = subprocess.run(watch, capture_output=True, text=True, env=env, timeout=10)
-            assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result.stderr
+            assert result.returncode == 0 and log.read_text().splitlines().count(
+                'pane close old-pane --session test-relay') == 1, result.stderr
+            assert not record.exists()
             old_vigilance.wait(timeout=5)
             assert new_vigilance.poll() is None and not mark.exists()
             assert handoff.read_text() == 'Pending supervision item\n' and 'successor vigilance PID' in (home / 'relay-history.md').read_text()
@@ -431,7 +448,8 @@ done
         assert result.returncode == 0, result.stderr
         log.write_text('')
         result = subprocess.run(['bash', '-c', watch], capture_output=True, text=True, env=sup_env, timeout=10)
-        assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result.stderr
+        assert result.returncode == 0 and log.read_text().splitlines().count(
+            'pane close old-pane --session test-relay') == 1, result.stderr
         successor.terminate()
     assert sup_handoff.read_text() == 'current state only\n', 'handoff stays current state only'
     assert 'successor vigilance PID' in (sup / 'relay-history.md').read_text()
