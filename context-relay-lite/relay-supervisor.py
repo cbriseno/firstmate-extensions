@@ -50,10 +50,10 @@ def pane_shell(session, pane, deadline):
     return int(info["shell_pid"]) if info["pane_id"] == pane else 0
 
 
-def official_state(mark, handoff):
+def official_context(mark, handoff):
     pointer = mark.parent.parent / "firstmate-home"
     if not pointer.is_file():
-        return None
+        return None, None
     home = Path(pointer.read_text().strip())
     if not home.is_absolute():
         raise ValueError("invalid Firstmate home")
@@ -61,7 +61,9 @@ def official_state(mark, handoff):
     if os.environ.get("FM_HOME") and Path(os.environ["FM_HOME"]).resolve() == home.resolve():
         state = Path(os.environ.get("FM_STATE_OVERRIDE") or state)
     overseer = state / "overseer"
-    return overseer if handoff.resolve() == (overseer / "handoff.md").resolve() else None
+    if handoff.resolve() == (overseer / "handoff.md").resolve():
+        return home, overseer
+    return None, None
 
 
 def watch_owner(state):
@@ -106,7 +108,7 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *
         return 75
     datetime.strptime(stamp.strip(), "%a %b %d %H:%M:%S %Y")
     first_pid = int(pid_text)
-    state = official_state(mark, Path(handoff))
+    _, state = official_context(mark, Path(handoff))
     session = os.environ.get("HERDR_SESSION") or "default"
     if state is not None:
         endpoint = (state / "session").read_text().strip()
@@ -164,6 +166,11 @@ def watch(seconds, *args):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[0] == "official-home":
+        home, _ = official_context(Path(args[1]), Path(args[2]))
+        if home is not None:
+            print(home)
+        sys.exit(0)
     if args[0] == "close":
         sys.exit(close(*args[1:]))
     sys.exit(watch(*args))

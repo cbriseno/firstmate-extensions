@@ -13,7 +13,8 @@
 # Supervisor mode (no Firstmate lock):
 # relay --supervisor HOME HARNESS MODEL EFFORT HANDOFF OLD_VIGILANCE_PID
 # relay --watch-supervisor HOME NEW_PANE START_FILE HANDOFF OLD_VIGILANCE_PID OLD_VIGILANCE_START
-# Successor, only AFTER reading HANDOFF and starting its own vigilance:
+# Firstmate overseer successors use bin/fm-overseer.sh relay-ready START_FILE.
+# Direct-mode successor, only AFTER reading HANDOFF and starting its vigilance:
 # relay --ready HOME START_FILE NEW_VIGILANCE_PID
 # HOME is the supervisor cwd; HANDOFF must be an absolute, existing file of at
 # most 4096 bytes holding only current state (the relay log goes to
@@ -135,18 +136,33 @@ else
       printf -v start_command '(cd %q && %s)' "$home" "$start_command"
       prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started, then waits for the live owner recorded in the session lock to release it. If it exits with a lock owner and a safe recovery, report that owner and recovery to the captain through the configured route; never delete state/.lock while that owner is live, and do not start the session until it exits. Then read the stow result and current state, and keep every pending item."
     else
-      printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
+      fm_home=
       language=${FM_LANGUAGE:-}
-      if [ -z "$language" ] && [ -f "$home/firstmate-home" ]; then
+      if [ -f "$home/firstmate-home" ]; then
         IFS= read -r fm_home < "$home/firstmate-home" || true
-        language=$(cat "${FM_CONFIG_OVERRIDE:-$fm_home/config}/language" 2>/dev/null) || language=
+        if [ -z "$language" ] && [ -n "$fm_home" ]; then
+          language=$(cat "${FM_CONFIG_OVERRIDE:-$fm_home/config}/language" 2>/dev/null) || language=
+        fi
+      fi
+      if ! official_home=$(python3 "$(dirname -- "$0")/relay-supervisor.py" official-home "$started" "$handoff"); then
+        rm -f -- "$started"
+        exit 2
+      fi
+      if [ -n "$official_home" ]; then
+        printf -v ready_command 'FM_HOME=%q bash %q relay-ready %q' "$official_home" "$official_home/bin/fm-overseer.sh" "$started"
+        ready_es="Como primer comando nativo en segundo plano, ejecuta una sola vez: \`$ready_command\`. Ese comando confirma el relevo y arma la vigilancia. Después, ante cada aviso, rearma según tu contrato."
+        ready_en="As your first native background command, run once: \`$ready_command\`. This command confirms the relay and arms the watch. After each event, rearm as described in your contract."
+      else
+        printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
+        ready_es="Arranca la vigilancia que indican tu contrato y el traspaso en segundo plano, verifica que corre y confirma con: \`$ready_command\`. Usa el PID real de la vigilancia."
+        ready_en="Start the vigilance specified in your handoff in the background, verify it is running, then confirm with: \`$ready_command\`. Use the actual vigilance PID."
       fi
       language=$(printf %s "$language" | tr 'A-Z_' 'a-z-')
       case "$language" in
         es|es-*)
-          prompt="Toma el relevo como supervisor del capitán en $home. Tu contrato de supervisor de Firstmate se carga solo desde CLAUDE.md o AGENTS.md de este directorio: síguelo, y habla y escribe en español. Lee el traspaso completo en $handoff (estado actual, no reglas) y conserva el trabajo pendiente y la política de avisos. Arranca la vigilancia que indican tu contrato y el traspaso en segundo plano, en el contexto del host fuera de cualquier sandbox de herramientas, verifica que corre y confirma en ese mismo contexto con: $ready_command . Usa el PID real de la vigilancia; no confirmes antes de vigilar. Es el relevo de un supervisor, no una sesión de primario: no ejecutes fm-session-start.sh." ;;
+          prompt="Toma el relevo como supervisor del capitán en $home. Tu contrato se carga desde CLAUDE.md o AGENTS.md de este directorio: síguelo, y habla y escribe en español. Lee el traspaso completo en $handoff y conserva el trabajo pendiente y la política de avisos. Ejecuta los comandos de vigilancia en el contexto del host fuera del sandbox de herramientas. $ready_es Es un relevo de supervisor: no ejecutes fm-session-start.sh." ;;
         *)
-          prompt="Take over as the captain's supervisor in $home. Read the complete handoff at $handoff and preserve all pending work and notification policy. Start the vigilance specified there in the background in the host context outside any tool sandbox, verify it is running, then confirm readiness in that same host context by running: $ready_command . Use the actual vigilance PID. Do not write readiness before watching. This is a supervisor relay, not a Firstmate primary session; do not run fm-session-start.sh. Your Firstmate overseer contract loads on its own from this directory's CLAUDE.md or AGENTS.md: follow it." ;;
+          prompt="Take over as the captain's supervisor in $home. Follow the contract loaded from this directory's CLAUDE.md or AGENTS.md. Read the complete handoff at $handoff and preserve all pending work and notification policy. Run watch commands in the host context outside the tool sandbox. $ready_en This is a supervisor relay. Do not run fm-session-start.sh." ;;
       esac
     fi
     [ "$model" = - ] || cmd+=("${m[@]}")

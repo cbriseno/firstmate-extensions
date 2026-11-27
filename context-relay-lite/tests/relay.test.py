@@ -429,20 +429,39 @@ done
     assert sup_state('relay_tokens=99999999\n')['state'] == 'below'
     assert sup_state('relay_tokens=bad\n')['state'] == 'unknown'
     # U4: language, contract pointer, finished outgoing vigilance, short handoff, separate history.
-    sup_env = {**env, 'FAKE_STARTED': 'no', 'FAKE_PID': '7000'}
+    sup_env = {**env, 'FAKE_STARTED': 'no', 'FAKE_PID': '7000', 'HERDR_RUN_FILE': str(run_file)}
+    sup_env.pop('FM_LANGUAGE', None)
+    sup_env.pop('FM_CONFIG_OVERRIDE', None)
+    sup_env.pop('FM_HOME', None)
     sup_handoff = sup / 'handoff.md'
     sup_handoff.write_text('current state only\n')
-    for language, expected, absent in (('es-MX', 'Toma el relevo como supervisor', 'Take over'),
-                                       ('en', 'Take over as the captain', 'Toma el relevo')):
-        (fm_home / 'config/language').write_text(language + '\n')
+    official_handoff = fm_home / 'state/overseer/handoff.md'
+    official_handoff.parent.mkdir(parents=True)
+    official_handoff.write_text('current Firstmate state\n')
+    for official, language, expected in (
+            (True, 'es-MX', 'Toma el relevo como supervisor'),
+            (True, 'en', 'Take over as the captain'),
+            (False, 'es-MX', 'Toma el relevo como supervisor'),
+            (False, 'en', 'Take over as the captain')):
+        if official:
+            (fm_home / 'config/language').write_text(language + '\n')
+        else:
+            sup_env['FM_LANGUAGE'] = language
         log.write_text('')
         for stale in (sup / 'state').glob('relay-*'):
             stale.unlink()
         result = subprocess.run(['bash', str(here / 'relay'), '--supervisor', str(sup), 'claude', 'm1', 'high',
-                                 str(sup_handoff), '999999999'], env=sup_env, capture_output=True, text=True, timeout=10)
+                                 str(official_handoff if official else sup_handoff), '999999999'],
+                                env=sup_env, capture_output=True, text=True, timeout=10)
         assert result.returncode == 1 and 'this primary stays' in result.stderr, result.stderr
-        run = next(line for line in log.read_text().splitlines() if line.startswith('pane run ')).replace('\\', '')
-        assert expected in run and absent not in run and 'CLAUDE.md' in run, run
+        prompt = shlex.split(run_file.read_text())[-1]
+        assert prompt.startswith(expected) and 'CLAUDE.md' in prompt, prompt
+        started = next((sup / 'state').glob('relay-start.*'))
+        if official:
+            assert f'bash {fm_home}/bin/fm-overseer.sh relay-ready {started}' in prompt, prompt
+            assert prompt.count('relay-ready') == 1 and '--ready' not in prompt and '<your-vigilance-pid>' not in prompt, prompt
+        else:
+            assert f'--ready {sup} {started} <your-vigilance-pid>' in prompt and 'relay-ready' not in prompt, prompt
     watch = next(line for line in result.stderr.splitlines() if '--watch-supervisor' in line)
     assert watch.endswith(' gone'), watch
     started = next((sup / 'state').glob('relay-start.*'))
