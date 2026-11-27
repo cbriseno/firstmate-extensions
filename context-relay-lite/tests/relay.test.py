@@ -438,21 +438,45 @@ done
     official_handoff = fm_home / 'state/overseer/handoff.md'
     official_handoff.parent.mkdir(parents=True)
     official_handoff.write_text('current Firstmate state\n')
+    overrides = {
+        'FM_STATE_OVERRIDE': str(home / 'separate state'),
+        'FM_CONFIG_OVERRIDE': str(home / 'separate config'),
+        'FM_DATA_OVERRIDE': str(home / 'separate data'),
+        'FM_PROJECTS_OVERRIDE': str(home / 'separate projects'),
+        'FM_OVERSEER_POLL': '2', 'FM_OVERSEER_WAIT': '15', 'FM_OVERSEER_ROUND': '30',
+        'FM_BACKEND': 'herdr',
+    }
+    for key in overrides:
+        sup_env.pop(key, None)
+    (fake / 'claude').write_text('#!/usr/bin/env python3\nimport json, os\n'
+                                'print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("FM_")}))\n')
+    (fake / 'claude').chmod(0o755)
     for official, language, expected in (
             (True, 'es-MX', 'Toma el relevo como supervisor'),
             (True, 'en', 'Take over as the captain'),
             (False, 'es-MX', 'Toma el relevo como supervisor'),
             (False, 'en', 'Take over as the captain')):
+        launch_env = sup_env.copy()
+        handoff = official_handoff if official else sup_handoff
+        if official and language == 'en':
+            launch_env.update(overrides, FM_HOME=str(fm_home), FM_RELAY_LITE=str(here / 'relay'))
+            handoff = Path(overrides['FM_STATE_OVERRIDE']) / 'overseer/handoff.md'
+            handoff.parent.mkdir(parents=True)
+            handoff.write_text(official_handoff.read_text())
+            Path(overrides['FM_CONFIG_OVERRIDE']).mkdir()
         if official:
-            (fm_home / 'config/language').write_text(language + '\n')
+            settings = Path(launch_env.get('FM_CONFIG_OVERRIDE', fm_home / 'config'))
+            (settings / 'language').write_text(language + '\n')
         else:
-            sup_env['FM_LANGUAGE'] = language
+            launch_env['FM_LANGUAGE'] = language
+        if official and language == 'en':
+            launch_env['FM_CONFIG_OVERRIDE'] = 'separate config'
         log.write_text('')
         for stale in (sup / 'state').glob('relay-*'):
             stale.unlink()
         result = subprocess.run(['bash', str(here / 'relay'), '--supervisor', str(sup), 'claude', 'm1', 'high',
-                                 str(official_handoff if official else sup_handoff), '999999999'],
-                                env=sup_env, capture_output=True, text=True, timeout=10)
+                                 str(handoff), '999999999'],
+                                cwd=home, env=launch_env, capture_output=True, text=True, timeout=10)
         assert result.returncode == 1 and 'this primary stays' in result.stderr, result.stderr
         prompt = shlex.split(run_file.read_text())[-1]
         assert prompt.startswith(expected) and 'CLAUDE.md' in prompt, prompt
@@ -460,6 +484,14 @@ done
         if official:
             assert f'bash {fm_home}/bin/fm-overseer.sh relay-ready {started}' in prompt, prompt
             assert prompt.count('relay-ready') == 1 and '--ready' not in prompt and '<your-vigilance-pid>' not in prompt, prompt
+            pane_env = {'PATH': env['PATH'], 'FM_STATE_OVERRIDE': '/different-server-state'}
+            launch = subprocess.run(['bash', '-c', run_file.read_text()], env=pane_env,
+                                    check=True, capture_output=True, text=True, timeout=10)
+            received = json.loads(launch.stdout)
+            assert received.get('FM_HOME') == str(fm_home), received
+            assert received.get('FM_RELAY_LITE') == str(here / 'relay'), received
+            expected_overrides = overrides if language == 'en' else dict.fromkeys(overrides, '')
+            assert {key: received.get(key) for key in overrides} == expected_overrides, received
         else:
             assert f'--ready {sup} {started} <your-vigilance-pid>' in prompt and 'relay-ready' not in prompt, prompt
     watch = next(line for line in result.stderr.splitlines() if '--watch-supervisor' in line)
