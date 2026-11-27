@@ -141,26 +141,34 @@ else
       language=${FM_LANGUAGE:-}
       if [ -f "$home/firstmate-home" ]; then
         IFS= read -r fm_home < "$home/firstmate-home" || true
-        if [ -z "$language" ] && [ -n "$fm_home" ]; then
-          language=$(cat "${FM_CONFIG_OVERRIDE:-$fm_home/config}/language" 2>/dev/null) || language=
-        fi
       fi
-      if ! official_home=$(python3 "$(dirname -- "$0")/relay-supervisor.py" official-home "$started" "$handoff"); then
+      language_config=${FM_CONFIG_OVERRIDE:-$fm_home/config}
+      if ! context=$(python3 "$(dirname -- "$0")/relay-supervisor.py" official-context "$started" "$handoff"); then
         rm -f -- "$started"
         exit 2
       fi
-      if [ -n "$official_home" ]; then
+      if [ -n "$context" ]; then
+        official_home=${context%$'\n'*}
+        owns_overrides=${context##*$'\n'}
+        language_config=${FM_CONFIG_OVERRIDE:-$official_home/config}
+        if [ "$owns_overrides" = 0 ]; then
+          language=
+          language_config=$official_home/config
+        fi
         # Herdr starts the new pane with the server's environment, not this Firstmate's.
         relay_path=$0
         case "$relay_path" in /*) ;; *) relay_path=$PWD/$relay_path ;; esac
         printf -v launch_env 'export FM_HOME=%q FM_RELAY_LITE=%q' "$official_home" "$relay_path"
         for setting in FM_STATE_OVERRIDE FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE FM_PROJECTS_OVERRIDE; do
-          value=${!setting:-}
+          value=
+          [ "$owns_overrides" = 0 ] || value=${!setting:-}
           case "$value" in ''|/*) ;; *) value=$PWD/$value ;; esac
           printf -v launch_env '%s %s=%q' "$launch_env" "$setting" "$value"
         done
         for setting in FM_OVERSEER_POLL FM_OVERSEER_WAIT FM_OVERSEER_ROUND FM_BACKEND FM_LANGUAGE; do
-          printf -v launch_env '%s %s=%q' "$launch_env" "$setting" "${!setting:-}"
+          value=
+          [ "$owns_overrides" = 0 ] || value=${!setting:-}
+          printf -v launch_env '%s %s=%q' "$launch_env" "$setting" "$value"
         done
         launch_env="$launch_env; "
         printf -v ready_command 'FM_HOME=%q bash %q relay-ready %q' "$official_home" "$official_home/bin/fm-overseer.sh" "$started"
@@ -170,6 +178,9 @@ else
         printf -v ready_command '%q --ready %q %q <your-vigilance-pid>' "$0" "$home" "$started"
         ready_es="Arranca la vigilancia que indican tu contrato y el traspaso en segundo plano, verifica que corre y confirma con: \`$ready_command\`. Usa el PID real de la vigilancia."
         ready_en="Start the vigilance specified in your handoff in the background, verify it is running, then confirm with: \`$ready_command\`. Use the actual vigilance PID."
+      fi
+      if [ -z "$language" ] && [ -n "$fm_home" ]; then
+        language=$(cat "$language_config/language" 2>/dev/null) || language=
       fi
       language=$(printf %s "$language" | tr 'A-Z_' 'a-z-')
       case "$language" in

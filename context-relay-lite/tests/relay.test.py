@@ -451,14 +451,18 @@ done
     (fake / 'claude').write_text('#!/usr/bin/env python3\nimport json, os\n'
                                 'print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("FM_")}))\n')
     (fake / 'claude').chmod(0o755)
-    for official, language, expected in (
-            (True, 'es-MX', 'Toma el relevo como supervisor'),
-            (True, 'en', 'Take over as the captain'),
-            (False, 'es-MX', 'Toma el relevo como supervisor'),
-            (False, 'en', 'Take over as the captain')):
+    other_fm_home = home / 'other Firstmate'
+    other_fm_home.mkdir()
+    for mode, language, expected in (
+            ('default', 'es-MX', 'Toma el relevo como supervisor'),
+            ('owned', 'en', 'Take over as the captain'),
+            ('foreign', 'en', 'Take over as the captain'),
+            ('direct', 'es-MX', 'Toma el relevo como supervisor'),
+            ('direct', 'en', 'Take over as the captain')):
+        official = mode != 'direct'
         launch_env = sup_env.copy()
         handoff = official_handoff if official else sup_handoff
-        if official and language == 'en':
+        if mode == 'owned':
             launch_env.update(overrides, FM_HOME=str(fm_home), FM_RELAY_LITE=str(here / 'relay'))
             handoff = Path(overrides['FM_STATE_OVERRIDE']) / 'overseer/handoff.md'
             handoff.parent.mkdir(parents=True)
@@ -469,8 +473,10 @@ done
             (settings / 'language').write_text(language + '\n')
         else:
             launch_env['FM_LANGUAGE'] = language
-        if official and language == 'en':
+        if mode == 'owned':
             launch_env['FM_CONFIG_OVERRIDE'] = 'separate config'
+        if mode == 'foreign':
+            launch_env.update(overrides, FM_HOME=str(other_fm_home), FM_LANGUAGE='es')
         log.write_text('')
         for stale in (sup / 'state').glob('relay-*'):
             stale.unlink()
@@ -479,7 +485,7 @@ done
                                 cwd=home, env=launch_env, capture_output=True, text=True, timeout=10)
         assert result.returncode == 1 and 'this primary stays' in result.stderr, result.stderr
         prompt = shlex.split(run_file.read_text())[-1]
-        assert prompt.startswith(expected) and 'CLAUDE.md' in prompt, prompt
+        assert 'CLAUDE.md' in prompt, prompt
         started = next((sup / 'state').glob('relay-start.*'))
         if official:
             assert f'bash {fm_home}/bin/fm-overseer.sh relay-ready {started}' in prompt, prompt
@@ -490,10 +496,12 @@ done
             received = json.loads(launch.stdout)
             assert received.get('FM_HOME') == str(fm_home), received
             assert received.get('FM_RELAY_LITE') == str(here / 'relay'), received
-            expected_overrides = overrides if language == 'en' else dict.fromkeys(overrides, '')
+            expected_overrides = overrides if mode == 'owned' else dict.fromkeys(overrides, '')
             assert {key: received.get(key) for key in overrides} == expected_overrides, received
+            assert received.get('FM_LANGUAGE') == '', received
         else:
             assert f'--ready {sup} {started} <your-vigilance-pid>' in prompt and 'relay-ready' not in prompt, prompt
+        assert prompt.startswith(expected), prompt
     watch = next(line for line in result.stderr.splitlines() if '--watch-supervisor' in line)
     assert watch.endswith(' gone'), watch
     started = next((sup / 'state').glob('relay-start.*'))
