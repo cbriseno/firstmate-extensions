@@ -255,7 +255,7 @@ def follow_up(mark, pane, handoff, record, reason, command):
             stream.write("notice-recorded\n")
 
 
-def close(session, outgoing, incoming, marker, *supervisor):
+def close(session, outgoing, incoming, marker, role, *proof):
     mark = Path(marker)
     record = next(launch_records(mark), None)
     with record.open() if record else nullcontext() as lock:
@@ -266,7 +266,19 @@ def close(session, outgoing, incoming, marker, *supervisor):
                 return 75
         if not mark.exists():
             return 75
-        return close_verified(session, outgoing, incoming, mark, *supervisor)
+        if role == "primary":
+            expected = (outgoing, int(proof[0]), proof[1])
+            try:
+                old_shell = pane_shell(session, outgoing, time.monotonic() + 2)
+                if (primary_launch(mark, incoming, outgoing) != expected
+                        or not original_process(process_table(timeout=2), old_shell, *expected[1:])):
+                    return 75
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                return 75
+            return close_verified(session, outgoing, incoming, mark)
+        if role == "supervisor":
+            return close_verified(session, outgoing, incoming, mark, *proof)
+        return 75
 
 
 def close_verified(session, outgoing, incoming, mark, *supervisor):
@@ -295,8 +307,8 @@ def close_verified(session, outgoing, incoming, mark, *supervisor):
     return 0
 
 
-def retire(session, outgoing, incoming, marker, *supervisor):
-    return subprocess.call([sys.executable, __file__, "close", session, outgoing, incoming, marker, *supervisor],
+def retire(session, outgoing, incoming, marker, *proof):
+    return subprocess.call([sys.executable, __file__, "close", session, outgoing, incoming, marker, *proof],
                            stdin=subprocess.DEVNULL, start_new_session=True)
 
 
@@ -312,6 +324,10 @@ def primary_launch(mark, incoming, outgoing=None):
                 and pid.isdecimal() and lines[:3] == [incoming, str(mark), stamp]):
             launches.append((pane, int(pid), stamp))
     return launches[0] if len(launches) == 1 else None
+
+
+def original_process(processes, shell, pid, stamp):
+    return processes.get(pid, (None, None))[1] == stamp.strip() and belongs(processes, pid, shell)
 
 
 def official_lock_wait(home, processes, candidate, deadline):
@@ -335,7 +351,7 @@ TRANSFERRED = object()
 TRANSFER_REFUSED = object()
 
 
-def observe_primary(outgoing, incoming, marker, *, deadline):
+def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline):
     mark = Path(marker)
     home, state, env = firstmate(mark, "")
     if mark.read_text() != "started":
@@ -350,19 +366,19 @@ def observe_primary(outgoing, incoming, marker, *, deadline):
     outgoing_shell = pane_shell(session, outgoing, deadline)
     processes = process_table(remaining(deadline))
     _, old_pid, old_stamp = launch
-    outgoing_verified = (processes.get(old_pid, (None, None))[1] == old_stamp.strip()
-                         and belongs(processes, old_pid, outgoing_shell))
+    if incoming_shell == outgoing_shell or not original_process(processes, outgoing_shell, old_pid, old_stamp):
+        return 75
     transfer_installed = (home / "bin/fm-lock-transfer.sh").is_file()
     ack_installed = (home / "bin/fm-lock-transfer-ack-lib.sh").is_file()
-    native_transfer = transfer_installed and ack_installed
+    native_transfer = not release_receipt and transfer_installed and ack_installed
     outgoing_caller = belongs(processes, os.getpid(), outgoing_shell)
-    successor_caller = native_transfer and outgoing_verified and belongs(processes, os.getpid(), owner)
-    if incoming_shell == outgoing_shell or not (outgoing_caller or successor_caller):
+    successor_caller = (native_transfer or release_receipt) and belongs(processes, os.getpid(), owner)
+    if not (outgoing_caller or successor_caller):
         return 75
     if native_transfer and outgoing_caller and belongs(processes, owner, outgoing_shell):
         foreground = incoming_info.get("foreground_processes", [])
         candidate = int(foreground[0]["pid"]) if foreground else 0
-        if (outgoing_verified and belongs(processes, os.getpid(), owner)
+        if (belongs(processes, os.getpid(), owner)
                 and belongs(processes, candidate, incoming_shell)
                 and official_lock_wait(home, processes, candidate, deadline)):
             result = subprocess.run(["bash", str(home / "bin/fm-lock.sh"), "transfer",
@@ -372,9 +388,12 @@ def observe_primary(outgoing, incoming, marker, *, deadline):
     if (not belongs(processes, owner, incoming_shell)
             or (state / ".session-start-complete").read_text().strip() != str(owner)):
         return 75
-    if native_transfer:
+    if native_transfer or release_receipt:
+        operation = ["transfer-ack", str(mark), str(owner)]
+        if release_receipt:
+            operation.extend(("--release-receipt", release_receipt))
         result = subprocess.run(
-            ["bash", str(home / "bin/fm-lock.sh"), "transfer-ack", str(mark), str(owner)],
+            ["bash", str(home / "bin/fm-lock.sh"), *operation],
             env=env, capture_output=True, text=True, timeout=remaining(deadline),
         )
         if result.returncode or result.stdout not in ("acknowledged\n", "empty\n"):
@@ -392,7 +411,7 @@ def observe_primary(outgoing, incoming, marker, *, deadline):
     )
     if result.returncode or (state / ".lock").read_text().strip() != str(owner):
         return 75
-    return retire(session, outgoing, incoming, marker)
+    return retire(session, outgoing, incoming, marker, "primary", str(old_pid), old_stamp)
 
 
 def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *, deadline):
@@ -447,7 +466,8 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *
                               or any((state / "pending-events").glob("*"))):
         return 75
     remaining(deadline)
-    return retire(session, outgoing, incoming, marker, handoff, str(active), outgoing_pid, outgoing_start)
+    return retire(session, outgoing, incoming, marker, "supervisor",
+                  handoff, str(active), outgoing_pid, outgoing_start)
 
 
 def report_lock_wait(mark, state, outgoing, session):
@@ -464,10 +484,10 @@ def report_lock_wait(mark, state, outgoing, session):
 def watch(seconds, *args):
     period = int(seconds)
     deadline = time.monotonic() + period
-    verify = observe_primary if len(args) == 3 else observe
-    outgoing, pane, marker, *supervisor = args
+    verify = observe if len(args) == 6 else observe_primary
+    outgoing, pane, marker, *options = args
     mark = Path(marker)
-    handoff = supervisor[0] if supervisor else ""
+    handoff = options[0] if verify is observe else ""
     home, state, _ = firstmate(mark, handoff)
     record = next(launch_records(mark), None) if home and (home / "bin/fm-primary-action.sh").is_file() else None
     command = next((line[8:] for line in record.read_text().splitlines()[3:]

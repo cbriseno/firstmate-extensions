@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # relay FIRSTMATE_HOME HARNESS MODEL EFFORT   ('-' keeps the harness default;
 # 'configured' reads config/primary-effort for an automatic primary relay)
-# relay --watch FIRSTMATE_HOME NEW_PANE START_FILE
+# relay --watch FIRSTMATE_HOME NEW_PANE START_FILE [--release-receipt ABSOLUTE_FILE]
 # Run after /stow. The successor's first foreground command writes START_FILE
 # before waiting for the session lock's live owner (fm-lock.sh wait-release).
 # Close only after the successor owns the lock and has confirmed startup and vigilance.
 # When Firstmate supports native transfer, transfer to the recorded successor
 # waiting on the lock and also require its native acknowledgement proof. After
 # transfer, the lock-owning successor can run the same --watch command.
+# After the supported shared release, resume the same command with
+# --release-receipt pointing to Firstmate's outgoing-retired.json.
 # Report an observed native consent promptly, with a fallback after 60 seconds
 # without startup. The readiness window is RELAY_WAIT_SECONDS (default 5).
 # Exit 1 retains the successor and prints its screen and exact --watch command.
@@ -45,6 +47,7 @@ if [ "${1:-}" = --help ]; then
   exit 0
 fi
 supervisor=0
+release_receipt=
 case "${1:-}" in
   --supervisor|--watch-supervisor) supervisor=1 ;;
   --ready)
@@ -81,8 +84,14 @@ if [ "${1:-}" = --watch ] || [ "${1:-}" = --watch-supervisor ]; then
   home=${2:?firstmate home} new=${3:?new pane} started=${4:?start file}
   case "$started" in "$home"/state/relay-start.*) ;; *) echo 'relay: wrong start file' >&2; exit 2 ;; esac
   [ -f "$started" ] || { echo 'relay: missing start file' >&2; exit 2; }
+  if [ "$supervisor" = 0 ] && [ "$#" -ne 4 ]; then
+    if [ "$#" -ne 6 ] || [ "$5" != --release-receipt ] || [[ "$6" != /* ]]; then
+      echo 'relay: expected --release-receipt and an absolute file' >&2; exit 2
+    fi
+    release_receipt=$6
+  fi
   if [ "$new" = "$pane" ]; then
-    [ "$supervisor" = 0 ] && supports_transfer "$home" || exit 2
+    [ "$supervisor" = 0 ] && { [ -n "$release_receipt" ] || supports_transfer "$home"; } || exit 2
     pane=$(python3 "$relay_helper" primary-outgoing "$started" "$new")
   fi
 else
@@ -208,8 +217,16 @@ else
       prompt="$prompt After you own the lock, handle and acknowledge your native pending wakes. Then verify this same relay from your pane: \`$continuation\`. It does not open a new successor."
     fi
     cmd+=("$prompt")
-    printf '%s\n%s\n%s\ncommand=%s\n' "$new" "$started" "${old_start:-$start}" \
-      "${start_command:-$ready_command}" > "$record"
+    {
+      printf '%s\n%s\n%s\ncommand=%s\n' "$new" "$started" "${old_start:-$start}" \
+        "${start_command:-$ready_command}"
+      if [ "$supervisor" = 0 ]; then
+        case "${CODEX_THREAD_ID:-}" in
+          ''|*$'\n'*|*$'\r'*) ;;
+          *) printf 'thread=%s\n' "$CODEX_THREAD_ID" ;;
+        esac
+      fi
+    } > "$record"
     if ! herdr pane run "$new" "${launch_env}cd $(printf %q "$home") && $(printf '%q ' "${cmd[@]}")"; then
       rm -f -- "$record" "$started"
       exit 1
@@ -220,19 +237,27 @@ else
   trap - EXIT HUP INT TERM
 fi
 result=0
-args=()
-[ "$supervisor" = 0 ] || args=("$handoff" "$old_vigilance" "$old_start")
+set -- "$pane" "$new" "$started"
+if [ "$supervisor" = 1 ]; then
+  set -- "$@" "$handoff" "$old_vigilance" "$old_start"
+elif [ -n "$release_receipt" ]; then
+  set -- "$@" "$release_receipt"
+fi
 python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-5}" \
-  "$pane" "$new" "$started" "${args[@]}" || result=$?
+  "$@" || result=$?
 [ "$result" = 75 ] || exit "$result"
 printf 'relay: successor in pane %s has not confirmed readiness; this primary stays. Check the native dialog or the handoff, then resume this SAME successor:\n' "$new" >&2
 if [ "$supervisor" = 1 ]; then
   printf '%q --watch-supervisor %q %q %q %q %q %q\n' "$0" "$home" "$new" "$started" "$handoff" "$old_vigilance" "$old_start" >&2
 else
-  if supports_transfer "$home"; then
+  if [ -n "$release_receipt" ]; then
+    printf '%q --watch %q %q %q --release-receipt %q\n' "$0" "$home" "$new" "$started" "$release_receipt" >&2
+  else
+    printf '%q --watch %q %q %q\n' "$0" "$home" "$new" "$started" >&2
+  fi
+  if [ -z "$release_receipt" ] && supports_transfer "$home"; then
     printf 'relay: after native transfer, continue this observation from the lock-owning successor pane.\n' >&2
   fi
-  printf '%q --watch %q %q %q\n' "$0" "$home" "$new" "$started" >&2
 fi
 herdr pane read "$new" --source recent-unwrapped --lines 60 >&2 || true
 exit 1

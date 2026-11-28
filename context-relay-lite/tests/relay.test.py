@@ -173,6 +173,10 @@ if command == 'split':
     print(json.dumps({'result': {'pane': {'pane_id': 'new-pane'}}}))
 elif command == 'process-info':
     shell = os.environ.get('FAKE_INCOMING_SHELL_PID') if sys.argv[4] == 'new-pane' else None
+    if sys.argv[4] == 'old-pane' and os.environ.get('FAKE_REUSED_SHELL_PID'):
+        reads = Path(os.environ['HERDR_LOG']).read_text().count('pane process-info --pane old-pane')
+        if reads > 1:
+            shell = os.environ['FAKE_REUSED_SHELL_PID']
     print(json.dumps({'result': {'process_info': {
         'pane_id': sys.argv[4], 'shell_pid': int(shell or os.environ['FAKE_SHELL_PID']),
         'foreground_processes': [{'pid': int(os.environ.get('FAKE_PID', '4242'))}],
@@ -305,7 +309,8 @@ done
     assert result.returncode == 2 and not log.read_text(), result.stderr
 
     # Repeated and concurrent invocations belong to the same outgoing process.
-    env.update(FAKE_STARTED='no', FAKE_PID='5000', FAKE_SCREEN=str(here / 'tests/startup-dialogs/codex.txt'))
+    env.update(FAKE_STARTED='no', FAKE_PID='5000', FAKE_SCREEN=str(here / 'tests/startup-dialogs/codex.txt'),
+               CODEX_THREAD_ID='outgoing-fixture')
     log.write_text('')
     args = command + ['codex', '-', '-']
     with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first, \
@@ -317,6 +322,9 @@ done
     assert again.returncode == 1
     watch1 = next(line for line in err1.splitlines() if ' --watch ' in line)
     assert watch1 in err2 and watch1 in again.stderr, (err1, err2, again.stderr)
+    launch = next(lines for record in state.glob('relay-launch.*')
+                  if (lines := record.read_text().splitlines())[1] == shlex.split(watch1)[-1])
+    assert [line for line in launch[3:] if line.startswith('thread=')] == ['thread=outgoing-fixture']
     assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 1, log.read_text()
     assert sum(line.startswith('pane run ') for line in log.read_text().splitlines()) == 1, log.read_text()
     # PID reuse with a different process start is a later relay.
@@ -354,9 +362,13 @@ done
     with subprocess.Popen(['sleep', '30']) as successor:
         try:
             mark = state / 'relay-start.primary-ready'
-            identity = base64.urlsafe_b64encode(b'old-pane\x000\x004242\x00start').decode().rstrip('=')
+            old_pid = os.getpid()
+            stamp = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(old_pid)],
+                                            env={**os.environ, 'LC_ALL': 'C', 'TZ': 'UTC'}, text=True).rstrip('\n')
+            launch_key = f'old-pane\x000\x00{old_pid}\x00{stamp}'.encode()
+            identity = base64.urlsafe_b64encode(launch_key).decode().rstrip('=')
             record = state / f'relay-launch.{identity}'
-            record.write_text(f'new-pane\n{mark}\nstart\n')
+            record.write_text(f'new-pane\n{mark}\n{stamp}\n')
             mark.write_text('started')
             watch = ['bash', str(here / 'relay'), '--watch', str(home), 'new-pane', str(mark)]
             proof = {**env, 'FAKE_INCOMING_SHELL_PID': str(successor.pid)}
@@ -370,17 +382,46 @@ done
             (fake / 'fm-lock-transfer-ack-lib.sh').touch()
             (fake / 'fm-lock.sh').write_text(
                 '#!/usr/bin/env bash\n[ "$1" = transfer-ack ] && [ "$2" = "$EXPECTED_MARK" ] && '
-                '[ "$3" = "$EXPECTED_OWNER" ] || exit 2\nprintf "%s\\n" "$NATIVE_ACK"\n')
+                '[ "$3" = "$EXPECTED_OWNER" ] || exit 2\n'
+                'if [ -n "${BOUND_RECEIPT:-}" ]; then\n'
+                '  [ "$#" = 5 ] && [ "$4" = --release-receipt ] && [ "$5" = "$BOUND_RECEIPT" ] || exit 2\n'
+                'else\n  [ "$#" = 3 ] || exit 2\nfi\nprintf "%s\\n" "$NATIVE_ACK"\n')
             proof.update(EXPECTED_MARK=str(mark), EXPECTED_OWNER=str(successor.pid))
             for unproved in ('', 'pending 5', 'acknowledged extra'):
                 retained = subprocess.run(watch, env={**proof, 'NATIVE_ACK': unproved},
                                           capture_output=True, timeout=10)
                 assert retained.returncode == 1, 'retain the predecessor without the successor’s native ack'
                 assert 'pane close' not in log.read_text() and mark.exists() and record.exists()
-            result = subprocess.run(watch, env={**proof, 'RELAY_WAIT_SECONDS': '12', 'NATIVE_ACK': 'acknowledged'},
-                                    capture_output=True, timeout=8)
-            assert result.returncode == 0 and 'pane close old-pane --session test-relay' in log.read_text(), result
-            assert not mark.exists() and not record.exists() and successor.poll() is None
+            (state / '.wake-queue').write_text('pending wake retained\n')
+            kept = record.read_bytes(), mark.read_bytes(), (state / '.wake-queue').read_bytes()
+            log.write_text('')
+            reused = subprocess.run(watch, env={**proof, 'NATIVE_ACK': 'acknowledged',
+                                               'FAKE_REUSED_SHELL_PID': str(successor.pid)},
+                                    capture_output=True, timeout=10)
+            assert reused.returncode == 1 and 'pane close' not in log.read_text(), 'retain a reused outgoing pane'
+            assert kept == (record.read_bytes(), mark.read_bytes(), (state / '.wake-queue').read_bytes())
+            receipt = home / 'release evidence' / 'outgoing-retired.json'
+            shared_watch = watch + ['--release-receipt', str(receipt)]
+            direct = {**proof, 'NATIVE_ACK': 'acknowledged'}
+            shared = {**direct, 'BOUND_RECEIPT': str(receipt)}
+            for rejected, rejected_proof in (
+                (watch, shared), (shared_watch, direct),
+                (shared_watch[:-1] + [str(home / 'unrelated.json')], shared),
+                (shared_watch, {**shared, 'NATIVE_ACK': 'pending 5'}),
+            ):
+                retained = subprocess.run(rejected, env=rejected_proof, capture_output=True, text=True, timeout=10)
+                assert retained.returncode == 1 and 'pane close' not in log.read_text(), retained
+                if rejected is shared_watch:
+                    assert '--release-receipt ' in retained.stderr and 'release\\ evidence/' in retained.stderr
+                assert kept == (record.read_bytes(), mark.read_bytes(), (state / '.wake-queue').read_bytes())
+            for continuation, native_proof in ((watch, direct), (shared_watch, shared)):
+                record.write_bytes(kept[0])
+                mark.write_bytes(kept[1])
+                log.write_text('')
+                result = subprocess.run(continuation, env={**native_proof, 'RELAY_WAIT_SECONDS': '12'},
+                                        capture_output=True, timeout=8)
+                assert result.returncode == 0 and 'pane close old-pane --session test-relay' in log.read_text(), result
+                assert not mark.exists() and not record.exists() and successor.poll() is None
         finally:
             for name in ('fm-lock.sh', 'fm-lock-transfer.sh', 'fm-lock-transfer-ack-lib.sh'):
                 (fake / name).unlink(missing_ok=True)
