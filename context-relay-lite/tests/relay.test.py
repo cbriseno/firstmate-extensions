@@ -356,7 +356,7 @@ done
             mark = state / 'relay-start.primary-ready'
             identity = base64.urlsafe_b64encode(b'old-pane\x000\x004242\x00start').decode().rstrip('=')
             record = state / f'relay-launch.{identity}'
-            record.write_text(f'new-pane\n{mark}\nold-start\n')
+            record.write_text(f'new-pane\n{mark}\nstart\n')
             mark.write_text('started')
             watch = ['bash', str(here / 'relay'), '--watch', str(home), 'new-pane', str(mark)]
             proof = {**env, 'FAKE_INCOMING_SHELL_PID': str(successor.pid)}
@@ -366,10 +366,24 @@ done
             assert subprocess.run(watch, env=proof, capture_output=True, timeout=10).returncode == 1
             assert 'pane close' not in log.read_text() and mark.exists() and record.exists()
             (state / 'watcher-ready').touch()
-            result = subprocess.run(watch, env={**proof, 'RELAY_WAIT_SECONDS': '12'}, capture_output=True, timeout=8)
+            (fake / 'fm-lock-transfer.sh').touch()
+            (fake / 'fm-lock-transfer-ack-lib.sh').touch()
+            (fake / 'fm-lock.sh').write_text(
+                '#!/usr/bin/env bash\n[ "$1" = transfer-ack ] && [ "$2" = "$EXPECTED_MARK" ] && '
+                '[ "$3" = "$EXPECTED_OWNER" ] || exit 2\nprintf "%s\\n" "$NATIVE_ACK"\n')
+            proof.update(EXPECTED_MARK=str(mark), EXPECTED_OWNER=str(successor.pid))
+            for unproved in ('', 'pending 5', 'acknowledged extra'):
+                retained = subprocess.run(watch, env={**proof, 'NATIVE_ACK': unproved},
+                                          capture_output=True, timeout=10)
+                assert retained.returncode == 1, 'retain the predecessor without the successor’s native ack'
+                assert 'pane close' not in log.read_text() and mark.exists() and record.exists()
+            result = subprocess.run(watch, env={**proof, 'RELAY_WAIT_SECONDS': '12', 'NATIVE_ACK': 'acknowledged'},
+                                    capture_output=True, timeout=8)
             assert result.returncode == 0 and 'pane close old-pane --session test-relay' in log.read_text(), result
             assert not mark.exists() and not record.exists() and successor.poll() is None
         finally:
+            for name in ('fm-lock.sh', 'fm-lock-transfer.sh', 'fm-lock-transfer-ack-lib.sh'):
+                (fake / name).unlink(missing_ok=True)
             successor.terminate()
     # A real startup denial left the old supervisor alive (live-4.log).
     # Pin that same retention path, including a dead or reused vigilance PID.

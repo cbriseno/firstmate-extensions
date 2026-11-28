@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -43,13 +44,19 @@ def belongs(processes, pid, shell):
     return False
 
 
-def pane_shell(session, pane, deadline):
+def pane_processes(session, pane, deadline):
     result = subprocess.check_output(
         ["herdr", "pane", "process-info", "--pane", pane, "--session", session], text=True,
         timeout=remaining(deadline),
     )
     info = json.loads(result)["result"]["process_info"]
-    return int(info["shell_pid"]) if info["pane_id"] == pane else 0
+    if info["pane_id"] != pane:
+        raise ValueError("Herdr reading returned a different pane")
+    return info
+
+
+def pane_shell(session, pane, deadline):
+    return int(pane_processes(session, pane, deadline)["shell_pid"])
 
 
 def official_context(mark, handoff):
@@ -293,24 +300,86 @@ def retire(session, outgoing, incoming, marker, *supervisor):
                            stdin=subprocess.DEVNULL, start_new_session=True)
 
 
+def primary_launch(mark, incoming, outgoing=None):
+    launches = []
+    for record in launch_records(mark):
+        try:
+            pane, role, pid, stamp = base64.urlsafe_b64decode(record.suffix[1:] + "===").decode().split("\0")
+        except ValueError:
+            continue
+        lines = record.read_text().splitlines()
+        if (pane != incoming and (outgoing is None or pane == outgoing) and role == "0"
+                and pid.isdecimal() and lines[:3] == [incoming, str(mark), stamp]):
+            launches.append((pane, int(pid), stamp))
+    return launches[0] if len(launches) == 1 else None
+
+
+def official_lock_wait(home, processes, candidate, deadline):
+    rows = subprocess.check_output(["ps", "-A", "-o", "pid=,command="], text=True, timeout=remaining(deadline))
+    for row in rows.splitlines():
+        fields = row.split(None, 1)
+        if len(fields) != 2 or not fields[1].endswith("fm-lock.sh wait-release"):
+            continue
+        if not belongs(processes, int(fields[0]), candidate):
+            continue
+        try:
+            argv = shlex.split(fields[1])
+        except ValueError:
+            continue
+        if argv[-2:] in (["bin/fm-lock.sh", "wait-release"], [str(home / "bin/fm-lock.sh"), "wait-release"]):
+            return True
+    return False
+
+
+TRANSFERRED = object()
+TRANSFER_REFUSED = object()
+
+
 def observe_primary(outgoing, incoming, marker, *, deadline):
     mark = Path(marker)
     home, state, env = firstmate(mark, "")
-    if mark.read_text().splitlines()[:1] != ["started"]:
+    if mark.read_text() != "started":
         return 75
-    owner = (state / ".lock").read_text().strip()
-    if (state / ".session-start-complete").read_text().strip() != owner:
-        return 75
-    if not any(base64.urlsafe_b64decode(record.suffix[1:] + "===").split(b"\0")[:2]
-               == [outgoing.encode(), b"0"] and record.read_text().splitlines()[:1] == [incoming]
-               for record in launch_records(mark)):
+    owner = int((state / ".lock").read_text().strip())
+    launch = primary_launch(mark, incoming, outgoing)
+    if launch is None:
         return 75
     session = os.environ.get("HERDR_SESSION") or "default"
-    incoming_shell = pane_shell(session, incoming, deadline)
+    incoming_info = pane_processes(session, incoming, deadline)
+    incoming_shell = int(incoming_info["shell_pid"])
     outgoing_shell = pane_shell(session, outgoing, deadline)
     processes = process_table(remaining(deadline))
-    if (incoming_shell == outgoing_shell or not belongs(processes, int(owner), incoming_shell)
-            or not belongs(processes, os.getpid(), outgoing_shell)):
+    _, old_pid, old_stamp = launch
+    outgoing_verified = (processes.get(old_pid, (None, None))[1] == old_stamp.strip()
+                         and belongs(processes, old_pid, outgoing_shell))
+    transfer_installed = (home / "bin/fm-lock-transfer.sh").is_file()
+    ack_installed = (home / "bin/fm-lock-transfer-ack-lib.sh").is_file()
+    native_transfer = transfer_installed and ack_installed
+    outgoing_caller = belongs(processes, os.getpid(), outgoing_shell)
+    successor_caller = native_transfer and outgoing_verified and belongs(processes, os.getpid(), owner)
+    if incoming_shell == outgoing_shell or not (outgoing_caller or successor_caller):
+        return 75
+    if native_transfer and outgoing_caller and belongs(processes, owner, outgoing_shell):
+        foreground = incoming_info.get("foreground_processes", [])
+        candidate = int(foreground[0]["pid"]) if foreground else 0
+        if (outgoing_verified and belongs(processes, os.getpid(), owner)
+                and belongs(processes, candidate, incoming_shell)
+                and official_lock_wait(home, processes, candidate, deadline)):
+            result = subprocess.run(["bash", str(home / "bin/fm-lock.sh"), "transfer",
+                                     str(mark), str(candidate)],
+                                    env=env, timeout=30)
+            return TRANSFERRED if result.returncode == 0 else TRANSFER_REFUSED
+    if (not belongs(processes, owner, incoming_shell)
+            or (state / ".session-start-complete").read_text().strip() != str(owner)):
+        return 75
+    if native_transfer:
+        result = subprocess.run(
+            ["bash", str(home / "bin/fm-lock.sh"), "transfer-ack", str(mark), str(owner)],
+            env=env, capture_output=True, text=True, timeout=remaining(deadline),
+        )
+        if result.returncode or result.stdout not in ("acknowledged\n", "empty\n"):
+            return 75
+    elif transfer_installed or ack_installed or (state / f".lock-retired.{old_pid}").is_file():
         return 75
     result = subprocess.run(
         ["bash", "-c", """
@@ -318,10 +387,10 @@ def observe_primary(outgoing, incoming, marker, *, deadline):
          identity=$(fm_pid_identity "$2") &&
          fm_primary_continuity_owns "$FM_STATE_OVERRIDE" "$identity" &&
          fm_watcher_healthy "$FM_STATE_OVERRIDE" "$1/fm-watch.sh"
-         """, "bash", str(home / "bin"), owner],
+         """, "bash", str(home / "bin"), str(owner)],
         env=env, timeout=remaining(deadline),
     )
-    if result.returncode or (state / ".lock").read_text().strip() != owner:
+    if result.returncode or (state / ".lock").read_text().strip() != str(owner):
         return 75
     return retire(session, outgoing, incoming, marker)
 
@@ -388,8 +457,8 @@ def report_lock_wait(mark, state, outgoing, session):
     shell = pane_shell(session, outgoing, time.monotonic() + 2)
     if belongs(process_table(timeout=2), owner, shell):
         print(f"relay: outgoing pane {outgoing} still holds the session lock (pid {owner}). "
-              "Check with bin/fm-lock.sh status. A live direct anchor releases only on normal harness exit. "
-              "Keep both panes and the handoff if continuity requires the predecessor to stay.", file=sys.stderr)
+              "Check with bin/fm-lock.sh status. A verified native transfer has not completed. "
+              "Keep both panes and the handoff, then retry the same attempt.", file=sys.stderr)
 
 
 def watch(seconds, *args):
@@ -422,6 +491,12 @@ def watch(seconds, *args):
         try:
             result = verify(*args, deadline=max(deadline, fallback) if settling else deadline)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            result = 75
+        if result is TRANSFERRED:
+            deadline = time.monotonic() + period
+            continue
+        if result is TRANSFER_REFUSED:
+            deadline = time.monotonic()
             result = 75
         if result != 75:
             return result
@@ -460,6 +535,12 @@ if __name__ == "__main__":
         home, _, owns_overrides = official_context(Path(args[1]), Path(args[2]))
         if home is not None:
             print(home, int(owns_overrides), sep="\n")
+        sys.exit(0)
+    if args[0] == "primary-outgoing":
+        launch = primary_launch(Path(args[1]), args[2])
+        if launch is None:
+            sys.exit("relay: no unique primary launch for this successor")
+        print(launch[0])
         sys.exit(0)
     if args[0] == "close":
         sys.exit(close(*args[1:]))
