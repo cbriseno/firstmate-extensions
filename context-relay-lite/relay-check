@@ -174,7 +174,17 @@ def main():
             # Firstmate's integrated relay reads this same check with --json and delivers the handoff request.
             return 0
         if result['role'] == 'supervisor':
-            print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff (current state only, at most 4096 bytes), run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
+            try:
+                with open(os.path.join(home, 'firstmate-home')) as stream:
+                    installation = stream.readline().strip()
+            except OSError:
+                installation = ''
+            if os.path.isabs(installation) and os.path.isfile(os.path.join(installation, 'bin/fm-overseer.sh')):
+                print(f'Context is {detail}: relay now. In the installation named by firstmate-home, '
+                      'update state/overseer/handoff.md (at most 4096 bytes) and run bin/fm-overseer.sh relay '
+                      'from this supervisor pane. Keep the same successor until its watch is verified.', file=sys.stderr)
+            else:
+                print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff (current state only, at most 4096 bytes), run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
         else:
             print(f'Context is {detail}: relay now (relay skill).', file=sys.stderr)
         return 2

@@ -564,6 +564,13 @@ done
         return json.loads(out.stdout)
     assert sup_state('enabled=on\n')['state'] == 'below'
     assert sup_state('enabled=on\nrelay_tokens=10\n')['state'] == 'reached'
+    sup_hook = [arg for arg in sup_probe if arg != '--json']
+    direct = subprocess.run(sup_hook, input=sup_payload, text=True, capture_output=True, env=env)
+    assert direct.returncode == 2 and 'run relay --supervisor' in direct.stderr
+    (fm_home / 'bin').mkdir(exist_ok=True)
+    (fm_home / 'bin/fm-overseer.sh').touch()
+    official = subprocess.run(sup_hook, input=sup_payload, text=True, capture_output=True, env=env)
+    assert official.returncode == 2 and 'bin/fm-overseer.sh relay' in official.stderr
     assert sup_state('relay_tokens=99999999\n')['state'] == 'below'
     assert sup_state('relay_tokens=bad\n')['state'] == 'unknown'
     # U4: language, contract pointer, finished outgoing vigilance, short handoff, separate history.
