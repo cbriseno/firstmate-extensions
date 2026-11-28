@@ -21,11 +21,11 @@ The relay replaces a Firstmate primary (Claude or Codex) with a fresh session of
 1. run `/stow`;
 2. open a sibling Herdr pane;
 3. start the same harness there with the instruction to take the firstmate role;
-4. read and answer authorized startup dialogs, then close its own pane only after the successor writes its start mark before waiting for the old lock.
+4. keep the outgoing pane until the successor has acquired the lock, completed session start, and armed its own watcher continuity.
 
 Steps 2-4 are `context-relay-lite/relay "$FIRSTMATE_HOME" <claude|codex> <model|-> <effort|->`, run from inside the primary's Herdr pane; `-` keeps the target harness's default.
-The successor then waits for the live owner that the session lock records (`bin/fm-lock.sh wait-release`), not for the pane's foreground process, and starts its session only once that owner has exited. If the owner is still live at the timeout, the wait names it and prints the safe recovery (let it exit or hand over; never delete `state/.lock` while it is live), and the successor reports that instead of starting. A Firstmate without `wait-release` keeps the previous wait on the outgoing process.
-If startup needs attention, the command returns the new pane's screen and an exact `--watch` command. Resolve the dialog and run that command to continue with the same successor. A login or a startup still blocked after 60 seconds keeps the outgoing primary open; it must use its configured alert route with the blocking screen. Herdr `working` or `done` alone never permits closing the old pane.
+The first command marks that the successor started waiting. It uses `bin/fm-lock.sh wait-release` and starts the session once the recorded owner releases the lock. Use the authorized native handoff for a supported live release. When the direct anchor must exit to release the lock, the relay retains both panes and its pending attempt.
+On timeout, the relay prints the successor screen and exact `--watch` command. A compatible Firstmate home records a primary action and routes a notice for an unstarted successor through its notification command and quiet hours. Give any required one-time consent in the successor pane and run the printed command to continue the same attempt.
 Register `context-relay-lite/relay-check "$FIRSTMATE_HOME"` as a Claude or Codex Stop hook to check the latest model call.
 The checker reads `config/relay-lite.json`; the existing `{"threshold_tokens": 250000}` remains effective for both primary harnesses when no per-harness token value is set.
 `context-relay-lite/relay-migrate "$FIRSTMATE_HOME"` keeps that scalar as the primary fallback, sets worker values to zero, retains other fields and copies the previous relay-lite file to `relay-lite.json.before-migration`.

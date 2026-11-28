@@ -137,6 +137,13 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
         assert history.read_bytes() == prior_history
         assert watchers[name].poll() is None and watchers[other].poll() is None
 
+        pending = handoff.with_name("pending-event")
+        pending.write_text("existing notice awaiting acknowledgement\n")
+        result = invoke(watchers[name].pid, RELAY_WAIT_SECONDS="1")
+        assert result.returncode == 1 and not closes.read_text() and pending.exists(), result
+        pending.unlink()  # The native ack owns this transition.
+        snapshot = (mark.read_bytes(), record.read_bytes())
+
         if name == "pc":
             # Each call fits alone, but the pair exceeds the shared four-second window.
             closes.write_text("")
@@ -161,6 +168,34 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
         assert result.returncode == 0 and closes.read_text() == f"{name}:w1:p1\n", (name, result)
         assert not mark.exists() and not record.exists()
         assert history.read_text().count(f"PID {watchers[name].pid} confirmed") == 2
+
+        if name == "pc":
+            native = Path(os.environ["FIRSTMATE_ROOT"]) / "bin"
+            (house / "bin").mkdir()
+            for file in ("fm-primary-action.sh", "fm-notify.py", "fm-wake-lib.sh", "fm-path-lib.sh"):
+                (house / "bin" / file).symlink_to(native / file)
+            (house / "config").mkdir()
+            (house / "config/notification-quiet-hours").write_text("23:00-07:00\n")
+            delivery = scratch / "delivery"
+            (house / "config/notification-command.json").write_text(json.dumps([
+                "bash", "-c",
+                f'printf "%s\\n" "$2" >> "{delivery}"; echo \'{{"event":"overseer-alert","receipt":"fixture"}}\'',
+                "notice",
+            ]))
+            record.write_text(f"w1:p2\n{mark}\ngone\n")
+            mark.touch()
+            blocked = {**env, "FM_NOTIFY_NOW": "02:00", "FM_LANGUAGE": "es-MX", "RELAY_WAIT_SECONDS": "1",
+                       "FM_WAKE_QUEUE": str(house / "state/.wake-queue")}
+            for _ in range(2):
+                result = subprocess.run(command, env=blocked, capture_output=True, timeout=10)
+                assert result.returncode == 1 and mark.exists(), result
+            action = house / "state/primary-actions/relay" / mark.name
+            held = (house / "state/notification-held.jsonl").read_text().splitlines()
+            assert "Dueño: primario. Plazo vencido" in action.read_text()
+            assert len(held) == 1 and "relay-ready" in held[0] and "w1:p2" in held[0] and not delivery.exists()
+            subprocess.run([sys.executable, str(native / "fm-notify.py"), "--home", str(house), "--flush"],
+                           env={**blocked, "FM_NOTIFY_NOW": "07:00"}, check=True, timeout=10)
+            assert len(delivery.read_text().splitlines()) == 1
 
         if name == "thinkpad":
             watchers[name].stdin.close()

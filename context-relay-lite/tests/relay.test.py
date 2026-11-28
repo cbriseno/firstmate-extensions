@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """relay-check threshold for Claude and Codex transcripts; relay pane steps with a fake herdr."""
+import base64
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -151,7 +153,7 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     # Model macOS: no flock and no readable Linux procfs; ps supplies lstart.
     (fake / 'flock').write_text('#!/bin/sh\nexit 127\n')
     (fake / 'flock').chmod(0o755)
-    (fake / 'ps').write_text('#!/bin/sh\nprintf "%s\\n" "$FAKE_START"\n')
+    (fake / 'ps').write_text(f'#!/bin/sh\n[ "$1" != -A ] || exec {shutil.which("ps")} "$@"\nprintf "%s\\n" "$FAKE_START"\n')
     (fake / 'ps').chmod(0o755)
     (fake / 'sitecustomize.py').write_text("""import pathlib
 original = pathlib.Path.read_text
@@ -170,8 +172,9 @@ command = sys.argv[2]
 if command == 'split':
     print(json.dumps({'result': {'pane': {'pane_id': 'new-pane'}}}))
 elif command == 'process-info':
+    shell = os.environ.get('FAKE_INCOMING_SHELL_PID') if sys.argv[4] == 'new-pane' else None
     print(json.dumps({'result': {'process_info': {
-        'pane_id': sys.argv[4], 'shell_pid': int(os.environ['FAKE_SHELL_PID']),
+        'pane_id': sys.argv[4], 'shell_pid': int(shell or os.environ['FAKE_SHELL_PID']),
         'foreground_processes': [{'pid': int(os.environ.get('FAKE_PID', '4242'))}],
     }}}))
 elif command == 'close' and os.environ.get('FAKE_REJECT_CLOSE'):
@@ -198,14 +201,15 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
         log.write_text('')
         env.update(FAKE_AGENT=harness, FAKE_SCREEN=str(here / 'tests/startup-dialogs' / (harness + '.txt')))
         result = subprocess.run(command + [harness, 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
-        assert result.returncode == 0, result.stderr
-        info, split, run, close = log.read_text().splitlines()
-        assert split.startswith('pane split old-pane') and close == 'pane close old-pane', log.read_text()
+        assert result.returncode == 1, result.stderr
+        info, split, run, read = log.read_text().splitlines()
+        assert split.startswith('pane split old-pane') and read.startswith('pane read new-pane'), log.read_text()
         assert run.startswith('pane run new-pane') and harness in run and flag in run, run
         # Without Firstmate's wait-release the previous wait on the outgoing pid remains.
         assert run.index('printf') < run.index('kill') < run.index('fm-session-start.sh'), run
         assert env['FAKE_PID'] in run and 'relay-start.' in run, run
-    assert not list((home / 'state').glob('relay-launch.*')), 'completed launches clean their records'
+        for retained in (home / 'state').glob('relay-*'):
+            retained.unlink()
 
     # U-D / issue 13: the successor waits for the live owner the session lock records,
     # not for the pane's foreground pid (here a pid that is already gone).
@@ -228,7 +232,7 @@ done
                FAKE_SCREEN=str(here / 'tests/startup-dialogs/claude.txt'))
     log.write_text('')
     result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 1, result.stderr
     pane_command = shlex.split(run_file.read_text())
     prompt = pane_command[-1]
     start_command = re.search(r'`(.*)`', prompt, re.S).group(1)
@@ -264,7 +268,7 @@ done
     for mark in state.glob('relay-start.*'): mark.unlink()
     for record in state.glob('relay-launch.*'): record.unlink()
     result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 1, result.stderr
     legacy = re.search(r'`(.*)`', shlex.split(run_file.read_text())[-1], re.S).group(1)
     assert 'wait-release' not in legacy and 'kill -0 99999999' in legacy, legacy
     for name in ('fm-lock.sh', 'fm-session-start.sh'): (home / 'bin' / name).unlink()
@@ -287,13 +291,13 @@ done
     log.write_text('')
     result = subprocess.run(command + ['codex', '-', '-'], env=env, capture_output=True, text=True, timeout=10)
     run = log.read_text().splitlines()[2]
-    assert result.returncode == 0 and ' -m ' not in run and 'model_reasoning_effort' not in run, run
+    assert result.returncode == 1 and ' -m ' not in run and 'model_reasoning_effort' not in run, run
 
     env['FAKE_PID'] = '4245'
     (home / 'config/primary-effort').write_text('low\n')
     log.write_text('')
     result = subprocess.run(command + ['claude', 'm1', 'configured'], env=env, capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0 and '--effort low' in log.read_text(), result.stderr
+    assert result.returncode == 1 and '--effort low' in log.read_text(), result.stderr
     (home / 'config/primary-effort').write_text('invalid\n')
     log.write_text('')
     result = subprocess.run(command + ['claude', 'm1', 'configured'], env=env, capture_output=True, text=True, timeout=10)
@@ -339,8 +343,33 @@ done
             log.write_text('')
             result = subprocess.run(['bash', str(here / 'relay'), '--watch', str(home), 'new-pane', str(mark)],
                                     env=env, capture_output=True, text=True, timeout=10)
-            assert result.returncode == 0 and log.read_text() == 'pane close old-pane\n', result
-            assert not mark.exists(), 'successful watch cleans the mark'
+            assert result.returncode == 1 and 'pane close' not in log.read_text(), result
+            assert mark.read_text() == 'started', 'preserve the same approved attempt before lock transfer'
+            mark.unlink()
+    (fake / 'fm-wake-lib.sh').write_text(
+        'fm_pid_identity() { echo "$1"; }\nfm_watcher_healthy() { test -e "$1/watcher-ready"; }\n')
+    (fake / 'fm-primary-wake-lib.sh').write_text(
+        'fm_primary_continuity_owns() { test "$2" = "$(cat "$1/continuity-owner")"; }\n')
+    with subprocess.Popen(['sleep', '30']) as successor:
+        try:
+            mark = state / 'relay-start.primary-ready'
+            identity = base64.urlsafe_b64encode(b'old-pane\x000\x004242\x00start').decode().rstrip('=')
+            record = state / f'relay-launch.{identity}'
+            record.write_text(f'new-pane\n{mark}\nold-start\n')
+            mark.write_text('started')
+            watch = ['bash', str(here / 'relay'), '--watch', str(home), 'new-pane', str(mark)]
+            proof = {**env, 'FAKE_INCOMING_SHELL_PID': str(successor.pid)}
+            for name in ('.lock', '.session-start-complete', 'continuity-owner'):
+                (state / name).write_text(f'{successor.pid}\n')
+            log.write_text('')
+            assert subprocess.run(watch, env=proof, capture_output=True, timeout=10).returncode == 1
+            assert 'pane close' not in log.read_text() and mark.exists() and record.exists()
+            (state / 'watcher-ready').touch()
+            result = subprocess.run(watch, env={**proof, 'RELAY_WAIT_SECONDS': '12'}, capture_output=True, timeout=8)
+            assert result.returncode == 0 and 'pane close old-pane --session test-relay' in log.read_text(), result
+            assert not mark.exists() and not record.exists() and successor.poll() is None
+        finally:
+            successor.terminate()
     # A real startup denial left the old supervisor alive (live-4.log).
     # Pin that same retention path, including a dead or reused vigilance PID.
     (home / 'config/relay-lite.json').write_text(json.dumps({

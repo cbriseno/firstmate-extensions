@@ -3,13 +3,13 @@
 # 'configured' reads config/primary-effort for an automatic primary relay)
 # relay --watch FIRSTMATE_HOME NEW_PANE START_FILE
 # Run after /stow. The successor's first foreground command writes START_FILE
-# before waiting for the session lock's live owner (fm-lock.sh wait-release). Only that mark permits
-# closing this pane; Herdr working/done alone can describe a startup dialog.
+# before waiting for the session lock's live owner (fm-lock.sh wait-release).
+# Close only after the successor owns the lock and has confirmed startup and vigilance.
 # An unstarted successor returns 1 after RELAY_WAIT_SECONDS (default 5), with
-# its screen and the exact --watch command. The outgoing primary must read and
-# answer authorized startup dialogs, then watch again, keeping this same pane.
-# After 60 s, or immediately for login, keep the primary and use its configured
-# alert route with the blocking screen. Never start a second successor on retry.
+# its screen, the exact --watch command, and a native follow-up when available.
+# If the harness requires consent, the operator acts in that pane. Then watch
+# again, keeping the same successor. For lock release use only the native
+# handoff with existing authorization. Direct anchors may require harness exit.
 # Supervisor mode (no Firstmate lock):
 # relay --supervisor HOME HARNESS MODEL EFFORT HANDOFF OLD_VIGILANCE_PID
 # relay --watch-supervisor HOME NEW_PANE START_FILE HANDOFF OLD_VIGILANCE_PID OLD_VIGILANCE_START
@@ -208,30 +208,19 @@ else
   rmdir -- "$launch_lock"
   trap - EXIT HUP INT TERM
 fi
-if [ "$supervisor" = 1 ]; then
-  result=0
-  python3 "$(dirname -- "$0")/relay-supervisor.py" "${RELAY_WAIT_SECONDS:-5}" \
-    "$pane" "$new" "$started" "$handoff" "$old_vigilance" "$old_start" || result=$?
-  [ "$result" = 75 ] || exit "$result"
-fi
-for ((i=0; supervisor == 0 && i<${RELAY_WAIT_SECONDS:-5}; i++)); do
-  ready=$(head -n 1 "$started")
-  if [ "$ready" = started ]; then
-    for candidate in "$home"/state/relay-launch.*; do
-      [ -f "$candidate" ] || continue
-      [ "$(sed -n '2p' "$candidate")" != "$started" ] || rm -f -- "$candidate"
-    done
-    rm -f -- "$started"
-    herdr pane close "$pane"
-    exit 0
-  fi
-  sleep 1
-done
-printf 'relay: successor in pane %s has not written its start mark; this primary stays. Read and answer authorized startup dialogs, then resume this SAME successor:\n' "$new" >&2
+relay_helper="$(dirname -- "$0")/relay-supervisor.py"
+result=0
+args=()
+[ "$supervisor" = 0 ] || args=("$handoff" "$old_vigilance" "$old_start")
+python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-5}" \
+  "$pane" "$new" "$started" "${args[@]}" || result=$?
+[ "$result" = 75 ] || exit "$result"
+printf 'relay: successor in pane %s has not confirmed readiness; this primary stays. Check the native dialog or the handoff, then resume this SAME successor:\n' "$new" >&2
 if [ "$supervisor" = 1 ]; then
   printf '%q --watch-supervisor %q %q %q %q %q %q\n' "$0" "$home" "$new" "$started" "$handoff" "$old_vigilance" "$old_start" >&2
 else
   printf '%q --watch %q %q %q\n' "$0" "$home" "$new" "$started" >&2
 fi
+python3 "$relay_helper" follow-up "$started" "$new" "${args[0]:-}" >&2
 herdr pane read "$new" --source recent-unwrapped --lines 60 >&2 || true
 exit 1
