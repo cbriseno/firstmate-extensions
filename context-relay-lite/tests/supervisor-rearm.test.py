@@ -6,6 +6,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -90,7 +91,7 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
         command = [str(RELAY), "--watch-supervisor", str(supervisor), "w1:p2",
                    str(mark), str(handoff), "-", "gone"]
 
-        def invoke(pid, reject=0):
+        def invoke(pid, reject=0, **overrides):
             closes.write_text("")
             mark.touch()
             record.write_text(f"w1:p2\n{mark}\ngone\n")
@@ -98,7 +99,7 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
                                        env=env, capture_output=True, text=True, timeout=12)
             assert readiness.returncode == 0, readiness
             snapshot = (mark.read_bytes(), record.read_bytes())
-            result = subprocess.run(command, env={**env, "TEST_REJECT": str(reject)},
+            result = subprocess.run(command, env={**env, "TEST_REJECT": str(reject), **overrides},
                                     capture_output=True, text=True, timeout=12)
             if result.returncode:
                 assert snapshot == (mark.read_bytes(), record.read_bytes()), result
@@ -160,4 +161,58 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
         assert result.returncode == 0 and closes.read_text() == f"{name}:w1:p1\n", (name, result)
         assert not mark.exists() and not record.exists()
         assert history.read_text().count(f"PID {watchers[name].pid} confirmed") == 2
-print("PASS: supervisor rearm, shared observation window, rejected close and retry in both Herdr sessions")
+
+        if name == "thinkpad":
+            watchers[name].stdin.close()
+            watchers[name].wait(timeout=5)
+            native = Path(os.environ["FIRSTMATE_ROOT"]) / "bin"
+            bin_dir = house / "bin"
+            bin_dir.mkdir()
+            for file in ("fm-overseer-arm.py", "fm-wake-lib.sh", "fm-path-lib.sh"):
+                shutil.copyfile(native / file, bin_dir / file)
+            (bin_dir / "fm-overseer-watch.sh").write_text("exec sleep 60\n")
+            endpoint = f"herdr {name}:w1:p2"
+            for proc_root in ("/proc", str(scratch / "no-proc")):
+                with ExitStack() as bound_stack:
+                    anchor = bound_stack.enter_context(subprocess.Popen(
+                        ["sh", "-c", "read trigger; exec sleep 60"], stdin=subprocess.PIPE,
+                    ))
+                    bound_stack.callback(anchor.terminate)
+                    env["FM_PROC_ROOT_OVERRIDE"] = proc_root
+                    fingerprint = ["bash", "-c", '. "$1" && fm_pid_identity "$2"', "bash",
+                                   str(bin_dir / "fm-wake-lib.sh"), str(anchor.pid)]
+                    bound = subprocess.check_output(fingerprint, env=env, text=True).rstrip("\n")
+                    bound_panes = {**layout, name: {**layout[name], "w1:p2": anchor.pid}}
+                    mark.touch()
+                    watch = bound_stack.enter_context(subprocess.Popen(
+                        [sys.executable, str(bin_dir / "fm-overseer-arm.py"), "watch",
+                         "--idle-bound", str(anchor.pid), bound, endpoint, endpoint,
+                         str(RELAY), "--ready", str(supervisor), str(mark)],
+                        env=env, stdout=subprocess.PIPE, text=True, start_new_session=True,
+                    ))
+                    bound_stack.callback(watch.terminate)
+                    assert watch.stdout.readline().strip() == "watch: idle delivery ready"
+                    lock = handoff.with_name("watch.lock")
+                    snapshot = lock.read_text()
+                    assert snapshot.splitlines() == [str(watch.pid), "session-watch", bound]
+
+                    result = invoke(watch.pid, TEST_PANES=json.dumps(bound_panes))
+                    assert result.returncode == 0, ("same detached successor", proc_root, result)
+                    assert closes.read_text() == f"{name}:w1:p1\n"
+                    assert not mark.exists() and not record.exists()
+                    assert f"PID {watch.pid} confirmed" in history.read_text()
+                    result = invoke(watch.pid, TEST_PANES=json.dumps(wrong_pane), RELAY_WAIT_SECONDS="1")
+                    assert result.returncode == 1 and not closes.read_text(), ("foreign binding", result)
+
+                    # Invalidate the fingerprint while keeping the same live PID in the incoming pane.
+                    anchor.stdin.close()
+                    for _ in range(30):
+                        if subprocess.check_output(fingerprint, env=env, text=True).rstrip("\n") != bound:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        raise AssertionError("fixture anchor did not exec")
+                    result = invoke(watch.pid, TEST_PANES=json.dumps(bound_panes), RELAY_WAIT_SECONDS="1")
+                    assert result.returncode == 1 and not closes.read_text(), ("expired binding", result)
+                    assert anchor.poll() is None and watch.poll() is None and lock.read_text() == snapshot
+print("PASS: legacy and detached supervisor rearm, foreign and expired bindings, shared deadline")

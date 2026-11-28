@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -73,10 +74,35 @@ def watch_owner(state):
         try:
             fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
-            owner, kind = stream.read().splitlines()
-            if kind == "session-watch":
-                return int(owner)
-    return 0
+            lines = stream.read().splitlines()
+            if len(lines) in (2, 3) and lines[1] == "session-watch" and lines[0].isdecimal():
+                return int(lines[0]), lines[2] if len(lines) == 3 else None
+    return None
+
+
+def bound_watch_belongs(home, state, processes, active, identity, incoming_shell, deadline):
+    if not identity or active not in processes:
+        return False
+    command = subprocess.check_output(
+        ["ps", "-ww", "-p", str(active), "-o", "command="],
+        env={**os.environ, "LC_ALL": "C"}, text=True, timeout=remaining(deadline),
+    )
+    # The detached watcher retains the anchor and the original Herdr endpoint.
+    # Firstmate can move that pane, so validate the anchor against its current shell.
+    match = re.fullmatch(r"\S+ (.+?) watch --idle-bound ([0-9]+) "
+                         + re.escape(identity) + r" herdr (\S+) herdr \3(?: .*)?", command.strip())
+    if not match or Path(match[1]).resolve() != (home / "bin/fm-overseer-arm.py").resolve():
+        return False
+    anchor = int(match[2])
+    if not belongs(processes, anchor, incoming_shell):
+        return False
+    current = subprocess.check_output(
+        ["bash", "-c", '. "$1" && fm_pid_identity "$2"', "bash",
+         str(home / "bin/fm-wake-lib.sh"), str(anchor)],
+        env={**os.environ, "FM_HOME": str(home), "FM_STATE_OVERRIDE": str(state.parent)},
+        text=True, timeout=remaining(deadline),
+    )
+    return current.rstrip("\n") == identity
 
 
 def close(session, outgoing, incoming, marker, handoff, vigilance, outgoing_pid, outgoing_start):
@@ -110,7 +136,7 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *
         return 75
     datetime.strptime(stamp.strip(), "%a %b %d %H:%M:%S %Y")
     first_pid = int(pid_text)
-    _, state, _ = official_context(mark, Path(handoff))
+    home, state, _ = official_context(mark, Path(handoff))
     session = os.environ.get("HERDR_SESSION") or "default"
     if state is not None:
         endpoint = (state / "session").read_text().strip()
@@ -131,10 +157,16 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *
     if not belongs(processes, os.getpid(), outgoing_shell):
         return 75
     first = processes.get(first_pid)
-    active = watch_owner(state) if state is not None else first_pid
+    owner = watch_owner(state) if state is not None else (first_pid, None)
+    if owner is None:
+        return 75
+    active, bound = owner
     if first is not None and (first[1] != stamp.strip() or first_pid != active):
         return 75
-    if not belongs(processes, active, incoming_shell):
+    if bound is not None:
+        if not bound_watch_belongs(home, state, processes, active, bound, incoming_shell, deadline):
+            return 75
+    elif not belongs(processes, active, incoming_shell):
         return 75
     if outgoing_start != "gone":
         old = int(outgoing_pid)
@@ -142,7 +174,7 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *
                 or not belongs(processes, old, outgoing_shell)):
             print("relay: outgoing vigilance identity changed; retaining this pane", file=sys.stderr)
             return 2
-    if state is not None and (watch_owner(state) != active or
+    if state is not None and (watch_owner(state) != owner or
                               (state / "session").read_text().strip() != endpoint):
         return 75
     remaining(deadline)
