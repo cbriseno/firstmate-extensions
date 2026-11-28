@@ -6,10 +6,12 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 
 
@@ -41,6 +43,8 @@ elif command == 'close':
     with open(os.environ['TEST_CLOSES'], 'a') as log:
         log.write(f'{session}:{target}\\n')
     sys.exit(int(os.environ.get('TEST_REJECT', '0')))
+elif command == 'read' and os.environ.get('TEST_SCREEN'):
+    print(Path(os.environ['TEST_SCREEN']).read_text())
 """
 
 
@@ -182,20 +186,49 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
                 f'printf "%s\\n" "$2" >> "{delivery}"; echo \'{{"event":"overseer-alert","receipt":"fixture"}}\'',
                 "notice",
             ]))
+            rendered = (f"FM_HOME={shlex.quote(str(house))} "
+                        f"bash {shlex.quote(str(house / 'bin/fm-overseer.sh'))} relay-ready {shlex.quote(str(mark))}")
             record.write_text(f"w1:p2\n{mark}\ngone\n")
-            mark.touch()
+            mark.write_text("")
+            screen = house / "screen"
+            wrapped = "\n    ".join(textwrap.wrap(rendered, width=54))
+            screen.write_text(f"Would you like to run the following command?\n\n  $\n    {wrapped}\n\n"
+                              "› 1. Yes, proceed (y)\n  3. No, and tell Codex what to do differently (esc)\n")
             blocked = {**env, "FM_NOTIFY_NOW": "02:00", "FM_LANGUAGE": "es-MX", "RELAY_WAIT_SECONDS": "1",
-                       "FM_WAKE_QUEUE": str(house / "state/.wake-queue")}
+                       "FM_WAKE_QUEUE": str(house / "state/.wake-queue"), "TEST_SCREEN": str(screen)}
             for _ in range(2):
                 result = subprocess.run(command, env=blocked, capture_output=True, timeout=10)
                 assert result.returncode == 1 and mark.exists(), result
             action = house / "state/primary-actions/relay" / mark.name
             held = (house / "state/notification-held.jsonl").read_text().splitlines()
             assert "Dueño: primario. Plazo vencido" in action.read_text()
-            assert len(held) == 1 and "relay-ready" in held[0] and "w1:p2" in held[0] and not delivery.exists()
+            assert len(held) == 1 and not delivery.exists()
+            assert f"command={rendered}" in record.read_text().splitlines()
+            notice = json.loads(held[0])["text"]
+            assert "Autoriza una vez" in notice and "w1:p2" in notice
+            for message, limit in ((notice, 240), (action.read_text().strip(), 300)):
+                assert len(message.encode()) <= limit and "w1:p2" in message
+                if "Fragmento: " in message:
+                    head, tail = message.split("Fragmento: ")[1].split("…")
+                    assert mark.name in message and rendered.startswith(head) and rendered.endswith(tail)
+                else:
+                    assert rendered in message
             subprocess.run([sys.executable, str(native / "fm-notify.py"), "--home", str(house), "--flush"],
                            env={**blocked, "FM_NOTIFY_NOW": "07:00"}, check=True, timeout=10)
-            assert len(delivery.read_text().splitlines()) == 1
+            assert delivery.read_text().splitlines() == [notice]
+
+            # The backup is an observation about startup, not a consent claim.
+            fallback_mark = state / "relay-start.fallback"
+            fallback_mark.touch()
+            os.utime(fallback_mark, (time.time() - 60, time.time() - 60))
+            record.write_text(f"w1:p2\n{fallback_mark}\ngone\n")
+            screen.write_text("Starting up. No consent screen.")
+            fallback = command[:4] + [str(fallback_mark), *command[5:]]
+            result = subprocess.run(fallback, env={**blocked, "FM_NOTIFY_NOW": "12:00"},
+                                    capture_output=True, timeout=10)
+            assert result.returncode == 1 and fallback_mark.exists(), result
+            reminder = delivery.read_text().splitlines()[1]
+            assert "Revisa el arranque" in reminder and "Autoriza" not in reminder and fallback_mark.name in reminder
 
         if name == "thinkpad":
             watchers[name].stdin.close()

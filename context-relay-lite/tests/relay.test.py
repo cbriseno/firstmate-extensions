@@ -237,6 +237,7 @@ done
     prompt = pane_command[-1]
     start_command = re.search(r'`(.*)`', prompt, re.S).group(1)
     assert 'fm-lock.sh wait-release' in start_command and 'kill -0' not in start_command, start_command
+    assert f'command={start_command}' in next((home / 'state').glob('relay-launch.*')).read_text().splitlines()
     assert 'state/.lock' in prompt and 'captain' in prompt, 'the successor is told what to do with a live owner'
     state = home / 'state'
     wait_calls, starts, owner = state / 'wait-calls', state / 'session-starts', state / 'owner-live'
@@ -519,6 +520,8 @@ done
         if official:
             assert f'bash {fm_home}/bin/fm-overseer.sh relay-ready {started}' in prompt, prompt
             assert prompt.count('relay-ready') == 1 and '--ready' not in prompt and '<your-vigilance-pid>' not in prompt, prompt
+            native_command = re.search(r'`([^`]+)`', prompt).group(1)
+            assert f'command={native_command}' in next((sup / 'state').glob('relay-launch.*')).read_text().splitlines()
             pane_env = {'PATH': env['PATH'], 'FM_STATE_OVERRIDE': '/different-server-state'}
             launch = subprocess.run(['bash', '-c', run_file.read_text()], env=pane_env,
                                     check=True, capture_output=True, text=True, timeout=10)

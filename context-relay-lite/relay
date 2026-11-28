@@ -5,8 +5,9 @@
 # Run after /stow. The successor's first foreground command writes START_FILE
 # before waiting for the session lock's live owner (fm-lock.sh wait-release).
 # Close only after the successor owns the lock and has confirmed startup and vigilance.
-# An unstarted successor returns 1 after RELAY_WAIT_SECONDS (default 5), with
-# its screen, the exact --watch command, and a native follow-up when available.
+# Report an observed native consent promptly, with a fallback after 60 seconds
+# without startup. The readiness window is RELAY_WAIT_SECONDS (default 5).
+# Exit 1 retains the successor and prints its screen and exact --watch command.
 # If the harness requires consent, the operator acts in that pane. Then watch
 # again, keeping the same successor. For lock release use only the native
 # handoff with existing authorization. Direct anchors may require harness exit.
@@ -94,6 +95,7 @@ else
       python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["process_info"]["foreground_processes"][0]["pid"])')
   fi
   mkdir -p "$home/state"
+  relay_helper="$(dirname -- "$0")/relay-supervisor.py"
   # Serialize launches and identify the outgoing process, including PID reuse.
   identity_pid=${old:-$old_vigilance}
   start=$(process_start "$identity_pid") || start=
@@ -124,17 +126,9 @@ else
   else
     started=$(mktemp "$home/state/relay-start.XXXXXX")
     launch_env=
+    start_command= ready_command=
     if [ "$supervisor" = 0 ]; then
-      # Wait for the lock owner that state/.lock records, not for the pane's foreground
-      # process: that pid can differ from the harness holding the lock, so a wait on
-      # it returns at once and session start then refuses. A Firstmate without
-      # fm-lock.sh wait-release keeps the previous wait on the outgoing pid.
-      if grep -q wait-release "$home/bin/fm-lock.sh" 2>/dev/null; then
-        printf -v start_command 'printf started > %q && bin/fm-lock.sh wait-release && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started"
-      else
-        printf -v start_command 'printf started > %q && while kill -0 %q 2>/dev/null; do sleep 1; done && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh' "$started" "$old"
-      fi
-      printf -v start_command '(cd %q && %s)' "$home" "$start_command"
+      start_command=$(python3 "$relay_helper" native-command "$home" "$started" "$old")
       prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started, then waits for the live owner recorded in the session lock to release it. If it exits with a lock owner and a safe recovery, report that owner and recovery to the captain through the configured route; never delete state/.lock while that owner is live, and do not start the session until it exits. Then read the stow result and current state, and keep every pending item."
     else
       fm_home=
@@ -171,7 +165,7 @@ else
           printf -v launch_env '%s %s=%q' "$launch_env" "$setting" "$value"
         done
         launch_env="$launch_env; "
-        printf -v ready_command 'FM_HOME=%q bash %q relay-ready %q' "$official_home" "$official_home/bin/fm-overseer.sh" "$started"
+        ready_command=$(python3 "$relay_helper" native-command "$official_home" "$started")
         ready_es="Como primer comando nativo en segundo plano, ejecuta una sola vez: \`$ready_command\`. Ese comando confirma el relevo y arma la vigilancia. Después, ante cada aviso, rearma según tu contrato."
         ready_en="As your first native background command, run once: \`$ready_command\`. This command confirms the relay and arms the watch. After each event, rearm as described in your contract."
       else
@@ -198,7 +192,8 @@ else
       rm -f -- "$started"
       exit 1
     fi
-    printf '%s\n%s\n%s\n' "$new" "$started" "${old_start:-$start}" > "$record"
+    printf '%s\n%s\n%s\ncommand=%s\n' "$new" "$started" "${old_start:-$start}" \
+      "${start_command:-$ready_command}" > "$record"
     if ! herdr pane run "$new" "${launch_env}cd $(printf %q "$home") && $(printf '%q ' "${cmd[@]}")"; then
       rm -f -- "$record" "$started"
       exit 1
@@ -221,6 +216,5 @@ if [ "$supervisor" = 1 ]; then
 else
   printf '%q --watch %q %q %q\n' "$0" "$home" "$new" "$started" >&2
 fi
-python3 "$relay_helper" follow-up "$started" "$new" "${args[0]:-}" >&2
 herdr pane read "$new" --source recent-unwrapped --lines 60 >&2 || true
 exit 1

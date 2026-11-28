@@ -112,6 +112,24 @@ def launch_records(mark):
             yield record
 
 
+def native_command(home, marker, predecessor=None):
+    # Use the launch's original shell quoting, including for pre-update records.
+    def quote(*values):
+        return subprocess.check_output(["bash", "-c", 'printf "%q\\n" "$@"', "bash", *map(str, values)],
+                                       text=True, timeout=2).splitlines()
+
+    if predecessor is None:
+        root, overseer, mark = quote(home, Path(home) / "bin/fm-overseer.sh", marker)
+        return f"FM_HOME={root} bash {overseer} relay-ready {mark}"
+    root, mark, old = quote(home, marker, predecessor)
+    lock_tool = Path(home) / "bin/fm-lock.sh"
+    # Native wait-release follows the actual lock owner, which can differ
+    # from the foreground process. Older homes keep their original wait.
+    wait = ("bin/fm-lock.sh wait-release" if lock_tool.is_file() and "wait-release" in lock_tool.read_text() else
+            f"while kill -0 {old} 2>/dev/null; do sleep 1; done")
+    return f"(cd {root} && printf started > {mark} && {wait} && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh)"
+
+
 def firstmate(mark, handoff):
     if handoff:
         home, _, owned = official_context(mark, Path(handoff))
@@ -141,12 +159,49 @@ def action(mark, handoff, operation, *description):
     ).returncode == 0
 
 
-def follow_up(marker, pane, handoff):
-    mark = Path(marker)
+def bounded_notice(summary, command, mark, limit, spanish):
+    exact = f"{summary} {command}" if command else ""
+    if exact and len(exact.encode()) <= limit:
+        return exact
+    reference = (f" Marca {mark.name}. Comando en el panel." if spanish else
+                 f" Marker {mark.name}. Command in pane.")
+    if not command:
+        return summary + reference
+    prefix = summary + reference + (" Fragmento: " if spanish else " Excerpt: ")
+    budget = max(0, limit - len((prefix + "…").encode()))
+    command_bytes = command.encode()
+    head = command_bytes[:budget // 2].decode(errors="ignore")
+    tail = command_bytes[len(command_bytes) - (budget - budget // 2):].decode(errors="ignore")
+    return prefix + head + "…" + tail
+
+
+def pending_command(screen, mark, command):
+    # A visible question, its choices, and the proposed command belong to
+    # the same dialog. Terminal history and a pane's agent status are not proof.
+    _, codex_header, choices = screen.rpartition("Would you like to run the following command?")
+    if codex_header and "Yes, proceed" in choices and "No, and tell Codex" in choices:
+        proposal = re.search(r"(?ms)^[ \t]*\$[ \t]*(?:\n[ \t]*)?(.+?)(?=\n[ \t]*\n|\n\s*[›>]?[ \t]*1\.|\Z)",
+                             choices)
+        candidate = proposal.group(1).strip() if proposal else ""
+    else:
+        _, bash_header, request = screen.rpartition("Bash command")
+        proposal, question, choices = request.partition("Do you want to proceed?")
+        if not bash_header or not question or "1. Yes" not in choices or "Esc to cancel" not in choices:
+            return ""
+        sections = re.split(r"(?m)^\s*[─╌]{4,}\s*$", proposal)
+        candidate = sections[1].strip() if len(sections) > 2 else ""
+    if command:
+        folded = r" ?".join(re.escape(line.strip()) for line in candidate.splitlines())
+        return command if re.fullmatch(folded, command) else ""
+    # A pre-update launch did not save the command. Recover the literal
+    # single-line proposal only when it names this attempt's original mark.
+    if "\n" not in candidate and mark.name in candidate and ("printf started >" in candidate or " relay-ready " in candidate):
+        return candidate
+    return ""
+
+
+def follow_up(mark, pane, handoff, record, reason, command):
     home, _, env = firstmate(mark, handoff)
-    record = next(launch_records(mark), None)
-    if home is None or record is None:
-        return
     with record.open("r+") as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
         if not mark.exists() or not record.exists():
@@ -154,31 +209,29 @@ def follow_up(marker, pane, handoff):
         launch = stream.read().splitlines()
         if launch[:1] != [pane]:
             return
+        if command and not any(line.startswith("command=") for line in launch[3:]):
+            stream.write(f"command={command}\n")
         notice_recorded = "notice-recorded" in launch[3:]
         config = Path(env.get("FM_CONFIG_OVERRIDE") or home / "config")
         language = config / "language"
         spanish = (env.get("FM_LANGUAGE") or (language.read_text() if language.is_file() else "")).lower().startswith("es")
         role = "supervisor" if handoff else ("primario" if spanish else "primary")
-        command = f"bin/fm-overseer.sh relay-ready …/{mark.name}" if handoff else f"printf started > state/{mark.name}"
-        lock_tool = home / "bin/fm-lock.sh"
-        if not handoff and lock_tool.is_file() and "wait-release" in lock_tool.read_text():
-            command += " && bin/fm-lock.sh wait-release && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh"
         if spanish:
             proof = "vigía y acuse" if handoff else "candado, vigía y acuse"
-            notice = f"Relevo de {role}, panel {pane}. Si se pide, autoriza una vez ({command}). Comprueba {proof}."
+            step = {"consent": "Autoriza una vez", "fallback": "Revisa el arranque", "readiness": "Verifica el relevo"}[reason]
+            message = f"Relevo de {role}, panel {pane}. {step}. Comprueba {proof}."
             owner = "Dueño: primario. Plazo vencido"
         else:
-            notice = (f"{role.capitalize()} relay, pane {pane}. If prompted, allow once ({command}). "
-                      f"Verify {'watch and ack' if handoff else 'lock, watch and ack'}.")
+            proof = "watch and ack" if handoff else "lock, watch and ack"
+            step = {"consent": "Allow once", "fallback": "Check startup", "readiness": "Verify the handoff"}[reason]
+            message = f"{role.capitalize()} relay, pane {pane}. {step}. Verify {proof}."
             owner = "Owner: primary. Deadline elapsed"
-        started = mark.stat().st_size != 0
-        detail = notice
-        if started:
-            detail = (f"Relevo de {role}, panel {pane}. Comprueba {proof} antes de cerrar la saliente." if spanish else
-                      f"{role.capitalize()} relay, pane {pane}. Verify readiness before closing the predecessor.")
-        if not action(mark, handoff, "open", f"{owner} {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}. {detail}"):
+        if reason != "readiness" and mark.stat().st_size:
             return
-        if notice_recorded or started or mark.stat().st_size or not (home / "bin/fm-notify.py").is_file():
+        description = f"{owner} {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}. {message}"
+        if not action(mark, handoff, "open", bounded_notice(description, command, mark, 300, spanish)):
+            return
+        if notice_recorded or reason == "readiness" or mark.stat().st_size or not (home / "bin/fm-notify.py").is_file():
             return
         now = os.environ.get("FM_NOTIFY_NOW") or datetime.now().strftime("%H:%M")
         quiet = home / "config/notification-quiet-hours"
@@ -187,7 +240,7 @@ def follow_up(marker, pane, handoff):
             return
         result = subprocess.run(
             [sys.executable, str(home / "bin/fm-notify.py"), "--home", str(home),
-             "--event", "overseer-alert", "--text", notice],
+             "--event", "overseer-alert", "--text", bounded_notice(message, command, mark, 240, spanish)],
             env=env, stderr=subprocess.PIPE, text=True, timeout=15,
         )
         print(result.stderr, end="", file=sys.stderr)
@@ -328,22 +381,81 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *
     return retire(session, outgoing, incoming, marker, handoff, str(active), outgoing_pid, outgoing_start)
 
 
+def report_lock_wait(mark, state, outgoing, session):
+    if mark.read_text().strip() != "started" or not (state / ".lock").is_file():
+        return
+    owner = int((state / ".lock").read_text().strip())
+    shell = pane_shell(session, outgoing, time.monotonic() + 2)
+    if belongs(process_table(timeout=2), owner, shell):
+        print(f"relay: outgoing pane {outgoing} still holds the session lock (pid {owner}). "
+              "Check with bin/fm-lock.sh status. A live direct anchor releases only on normal harness exit. "
+              "Keep both panes and the handoff if continuity requires the predecessor to stay.", file=sys.stderr)
+
+
 def watch(seconds, *args):
-    deadline = time.monotonic() + int(seconds)
+    period = int(seconds)
+    deadline = time.monotonic() + period
     verify = observe_primary if len(args) == 3 else observe
-    while time.monotonic() < deadline:
+    outgoing, pane, marker, *supervisor = args
+    mark = Path(marker)
+    handoff = supervisor[0] if supervisor else ""
+    home, state, _ = firstmate(mark, handoff)
+    record = next(launch_records(mark), None) if home and (home / "bin/fm-primary-action.sh").is_file() else None
+    command = next((line[8:] for line in record.read_text().splitlines()[3:]
+                    if line.startswith("command=")), "") if record else ""
+    settling = bool(record and not mark.stat().st_size)
+    expected = command
+    if settling and not command:
+        if handoff:
+            expected = native_command(home, mark)
+        else:
+            identity = base64.urlsafe_b64decode(record.suffix[1:] + "===")
+            predecessor = identity.decode().split("\0")[2:3]
+            if predecessor:
+                expected = native_command(home, mark, predecessor[0])
+    fallback = time.monotonic() + max(0, 60 - (time.time() - mark.stat().st_mtime)) if settling else deadline
+    session = os.environ.get("HERDR_SESSION") or "default"
+    while mark.exists():
+        if settling and mark.stat().st_size:
+            settling = False
+            deadline = max(deadline, time.monotonic() + period)
         try:
-            result = verify(*args, deadline=deadline)
+            result = verify(*args, deadline=max(deadline, fallback) if settling else deadline)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             result = 75
         if result != 75:
             return result
-        time.sleep(max(0, min(1, deadline - time.monotonic())))
+        if settling:
+            try:
+                screen = subprocess.check_output(
+                    ["herdr", "pane", "read", pane, "--source", "visible", "--session", session],
+                    text=True, timeout=2,
+                )
+            except (OSError, subprocess.SubprocessError):
+                screen = ""
+            observed = pending_command(screen, mark, expected)
+            if not observed and not command:
+                observed = pending_command(screen, mark, "")
+            if observed or time.monotonic() >= fallback:
+                follow_up(mark, pane, handoff, record, "consent" if observed else "fallback", observed or command)
+                if mark.exists() and mark.stat().st_size:
+                    continue
+                break
+        elif time.monotonic() >= deadline:
+            if record:
+                follow_up(mark, pane, handoff, record, "readiness", command)
+            if verify is observe_primary:
+                report_lock_wait(mark, state, outgoing, session)
+            break
+        time.sleep(max(0, min(1, (fallback if settling else deadline) - time.monotonic())))
     return 75
 
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[0] == "native-command":
+        print(native_command(*args[1:]))
+        sys.exit(0)
     if args[0] == "official-context":
         home, _, owns_overrides = official_context(Path(args[1]), Path(args[2]))
         if home is not None:
@@ -351,10 +463,8 @@ if __name__ == "__main__":
         sys.exit(0)
     if args[0] == "close":
         sys.exit(close(*args[1:]))
-    if args[0] == "follow-up":
-        try:
-            follow_up(*args[1:])
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f"relay: could not finish native follow-up: {error}", file=sys.stderr)
-        sys.exit(0)
-    sys.exit(watch(*args))
+    try:
+        sys.exit(watch(*args))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"relay: could not finish observation: {error}", file=sys.stderr)
+        sys.exit(75)
