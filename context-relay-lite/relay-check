@@ -49,6 +49,84 @@ def measurement(transcript):
     return harness, model, used, window
 
 
+def compactions(transcript):
+    """Return (count, model, lowest context before one) for this chat's compactions.
+
+    A harness compacts on its own once the context passes its limit; a chat that
+    compacted lost detail its relay note would have kept, and a threshold above
+    that limit is never reached. Markers can sit anywhere in a resumed chat, so
+    the whole transcript is scanned, parsing only candidate lines.
+    """
+    count, model, used, peak, peak_model = 0, None, None, None, None
+    markers = (b'"compacted"', b'context_compacted', b'compact_boundary', b'turn_context', b'token_count')
+    with open(transcript, 'rb') as stream:
+        for raw in stream:
+            if not any(marker in raw for marker in markers):
+                continue
+            try:
+                row = json.loads(raw)
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(row, dict):
+                continue
+            payload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
+            if row.get('type') == 'turn_context' and payload.get('model'):
+                model = payload['model']
+            elif row.get('type') == 'event_msg' and payload.get('type') == 'token_count':
+                info = payload.get('info') if isinstance(payload.get('info'), dict) else {}
+                usage = info.get('last_token_usage') if isinstance(info.get('last_token_usage'), dict) else {}
+                used = number(usage.get('input_tokens'))
+            elif (row.get('type') == 'compacted'
+                  or (row.get('type') == 'event_msg' and payload.get('type') == 'context_compacted')):
+                count += 1
+                if used is not None and (peak is None or used < peak or peak_model != model):
+                    peak, peak_model = used, model
+                used = None
+            elif row.get('type') == 'system' and row.get('subtype') == 'compact_boundary':
+                count += 1
+                metadata = row.get('compactMetadata') if isinstance(row.get('compactMetadata'), dict) else {}
+                before = number(metadata.get('preTokens'))
+                if before is not None and (peak is None or before < peak or peak_model != model):
+                    peak, peak_model = before, model
+    return count, peak_model, peak
+
+
+LEARNED = 'state/relay-lite-compaction.json'
+
+
+def learned_limit(home, harness, model, observed):
+    """Remember the lowest context at which HARNESS/MODEL compacted in this home.
+
+    The relay must land before the harness compacts, so the effective token limit
+    is 90% of that point when it is lower than the configured one.
+    """
+    path = os.path.join(home, LEARNED)
+    try:
+        with open(path) as stream:
+            points = json.load(stream)
+        if not isinstance(points, dict):
+            points = {}
+    except (OSError, ValueError):
+        points = {}
+    key = f'{harness}:{model}'
+    point = number(points.get(key))
+    if observed and harness and model and (point is None or observed < point) \
+            and os.path.isdir(os.path.dirname(path)):
+        point = observed
+        points[key] = int(observed)
+        temporary = f'{path}.{os.getpid()}'
+        try:
+            with open(temporary, 'w') as stream:
+                json.dump(points, stream, sort_keys=True)
+            os.replace(temporary, path)
+        except OSError:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+    return int(point * 0.9) if point else None
+
+
 def number(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0:
         return value
@@ -129,12 +207,24 @@ def evaluate(home, payload, supervisor=False):
                    ('percent' in thresholds and (percent is None or percent > 100)))
         if percent is not None and percent > 100:
             percent = None
+        enabled = (limit is not None and limit > 0) or (percent is not None and percent > 0)
+        compacted, compacted_model, compacted_at = compactions(payload['transcript_path'])
+        learned = None
+        if enabled:
+            same = compacted_model in (None, model)
+            if not same:  # the point belongs to the model that compacted
+                learned_limit(home, harness, compacted_model, compacted_at)
+            learned = learned_limit(home, harness, model, compacted_at if same else None)
+        if learned and limit is not None and limit > 0 and learned < limit:
+            limit = learned
         result.update(threshold_tokens=limit, threshold_percent=percent,
-                      percent_used=used * 100 / window if window else None)
+                      percent_used=used * 100 / window if window else None, compactions=compacted)
         if limit is not None and limit > 0 and used >= limit:
             result['reached'].append('tokens')
         if percent is not None and percent > 0 and window and used * 100 >= percent * window:
             result['reached'].append('percent')
+        if enabled and compacted:
+            result['reached'].append('compacted')
         result['state'] = 'reached' if result['reached'] else 'below'
         if invalid:
             result['reason'] = 'invalid_threshold'

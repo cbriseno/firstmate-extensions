@@ -110,6 +110,31 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
                             env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
 
+    # A harness that compacts below the configured limit never reaches it: a
+    # compacted chat relays at its next turn end, and the observed compaction
+    # point lowers the limit for later chats of that model. Off stays off.
+    state = home / 'state'
+    state.mkdir(exist_ok=True)
+    learned = state / 'relay-lite-compaction.json'
+    learned.unlink(missing_ok=True)
+    context = {'type': 'turn_context', 'payload': {'model': 'small'}}
+    def usage(tokens):
+        return {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+            'last_token_usage': {'input_tokens': tokens}, 'model_context_window': 1000}}}
+    compacted = {'type': 'compacted', 'payload': {}}
+    limits = {'worker': {'codex': {'tokens': 400, 'percent': 0}}}
+    assert reached('worker', usage(60), limits, prefix=(context, usage(250), compacted, context))
+    assert json.loads(learned.read_text()) == {'codex:small': 250}
+    assert reached('worker', usage(230), limits, prefix=(context,))  # 90% of 250
+    assert not reached('worker', usage(220), limits, prefix=(context,))
+    other = {'type': 'turn_context', 'payload': {'model': 'large'}}
+    assert not reached('worker', usage(300), limits, prefix=(other,))
+    off = {'worker': {'codex': {'tokens': 0, 'percent': 0}}}
+    assert not reached('worker', usage(60), off, prefix=(context, usage(250), compacted, context))
+    claude_compacted = {'type': 'system', 'subtype': 'compact_boundary', 'compactMetadata': {'preTokens': 500}}
+    claude_limits = {'worker': {'claude': {'tokens': 900, 'percent': 0}}}
+    assert reached('worker', rows['claude'], claude_limits, prefix=(claude_compacted,))
+
     # Migration preserves current activation, archives legacy data and is repeatable.
     legacy_json = {'relay_policy': {'claude': {'compactions': 2, 'min_context_percent': 80}}}
     legacy_text = 'codex: compactaciones:4\nclaude: umbral:400000\n'
