@@ -534,6 +534,19 @@ def observe(outgoing, incoming, marker, handoff, outgoing_pid, outgoing_start, *
                   handoff, str(active), outgoing_pid, outgoing_start)
 
 
+def startup_fallback(now, fallback, start_limit, screen):
+    """Defer a due start fallback while the successor's first turn visibly runs.
+
+    Both harnesses show "esc to interrupt" during a turn. A slow model can take
+    more than a minute to reach its first command, and treating that as a
+    blocked start ended the observation before the successor waited for the
+    lock. The deferral never passes RELAY_START_SECONDS.
+    """
+    if fallback <= now < start_limit and "esc to interrupt" in screen:
+        return min(start_limit, now + 15)
+    return fallback
+
+
 def report_lock_wait(mark, state, outgoing, session):
     if mark.read_text().strip() != "started" or not (state / ".lock").is_file():
         return
@@ -571,6 +584,8 @@ def watch(seconds, *args):
             if predecessor:
                 expected = native_command(home, mark, predecessor[0])
     fallback = time.monotonic() + max(0, 60 - (time.time() - mark.stat().st_mtime)) if settling else deadline
+    start_limit = time.monotonic() + max(0, int(os.environ.get("RELAY_START_SECONDS", "600"))
+                                         - (time.time() - mark.stat().st_mtime))
     session = os.environ.get("HERDR_SESSION") or "default"
     while mark.exists():
         if settling and mark.stat().st_size:
@@ -581,8 +596,12 @@ def watch(seconds, *args):
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             result = 75
         if result is TRANSFERRED:
-            deadline = time.monotonic() + period
-            continue
+            # The successor owns the lock now and closes this pane itself once it
+            # has acknowledged its wakes (close-after-ack): nothing is left here.
+            print(f"relay: the session lock passed to the successor in pane {pane}. You are no longer "
+                  "the primary: stop now. The successor closes this pane once it has acknowledged "
+                  "its pending wakes.", file=sys.stderr)
+            return 0
         if result is TRANSFER_REFUSED:
             deadline = time.monotonic()
             result = 75
@@ -599,6 +618,8 @@ def watch(seconds, *args):
             observed = pending_command(screen, mark, expected)
             if not observed and not command:
                 observed = pending_command(screen, mark, "")
+            if not observed:
+                fallback = startup_fallback(time.monotonic(), fallback, start_limit, screen)
             if observed or time.monotonic() >= fallback:
                 follow_up(mark, pane, handoff, record, "consent" if observed else "fallback", observed or command)
                 if mark.exists() and mark.stat().st_size:

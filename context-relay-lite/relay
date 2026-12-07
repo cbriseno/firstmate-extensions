@@ -13,7 +13,11 @@
 # After the supported shared release, resume the same command with
 # --release-receipt pointing to Firstmate's outgoing-retired.json.
 # Report an observed native consent promptly, with a fallback after 60 seconds
-# without startup. The readiness window is RELAY_WAIT_SECONDS (default 5).
+# without startup. The fallback waits while the successor's first turn visibly
+# runs, up to RELAY_START_SECONDS (default 600). The readiness window is
+# RELAY_WAIT_SECONDS (default 30). A primary relay exits 0 as soon as the lock
+# passes to the successor, which closes the outgoing pane after acknowledging
+# its pending wakes.
 # Exit 1 retains the successor and prints its screen and exact --watch command.
 # If the harness requires consent, the operator acts in that pane. Then watch
 # again, keeping the same successor. If native transfer is unavailable or
@@ -276,7 +280,7 @@ if [ "$supervisor" = 1 ]; then
 elif [ -n "$release_receipt" ]; then
   set -- "$@" "$release_receipt"
 fi
-python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-5}" \
+python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-30}" \
   "$@" || result=$?
 [ "$result" = 75 ] || exit "$result"
 printf 'relay: successor in pane %s has not confirmed readiness; this primary stays. Check the native dialog or the handoff, then resume this SAME successor:\n' "$new" >&2

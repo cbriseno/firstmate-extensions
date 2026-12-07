@@ -704,5 +704,18 @@ done
     result = subprocess.run(['bash', str(here / 'relay'), '--supervisor', str(sup), 'claude', 'm1', 'high',
                              str(sup_handoff), '-'], env=sup_env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 2 and '4096' in result.stderr and 'pane split' not in log.read_text()
+import importlib.util
+spec = importlib.util.spec_from_file_location('relay_supervisor', here / 'relay-supervisor.py')
+supervisor = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(supervisor)
+working = 'Working (75s - esc to interrupt)'
+# A first turn that is still running defers the start fallback, never past the start limit.
+assert supervisor.startup_fallback(100, 60, 600, working) == 115
+assert supervisor.startup_fallback(595, 60, 600, working) == 600
+assert supervisor.startup_fallback(600, 60, 600, working) == 60
+# A screen with no running turn, or a fallback not yet due, keeps the fallback.
+assert supervisor.startup_fallback(100, 60, 600, 'Sign in to continue') == 60
+assert supervisor.startup_fallback(50, 60, 600, working) == 60
+print('PASS: a successor whose first turn still runs is not reported as a blocked start')
 print('PASS: supervisor role, disabled defaults, startup denial retains old vigilance, confirmed successor closes old pane')
 print('PASS: threshold for both harnesses; startup mark before lock wait; dialogs retain primary; watch resumes the same pane')
