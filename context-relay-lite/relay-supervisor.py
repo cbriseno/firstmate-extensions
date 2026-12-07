@@ -128,13 +128,19 @@ def native_command(home, marker, predecessor=None):
     if predecessor is None:
         root, overseer, mark = quote(home, Path(home) / "bin/fm-overseer.sh", marker)
         return f"FM_HOME={root} bash {overseer} relay-ready {mark}"
-    root, mark, old = quote(home, marker, predecessor)
+    root, mark, old, relay = quote(home, marker, predecessor, Path(__file__).parent / "relay")
     lock_tool = Path(home) / "bin/fm-lock.sh"
     # Native wait-release follows the actual lock owner, which can differ
     # from the foreground process. Older homes keep their original wait.
     wait = ("bin/fm-lock.sh wait-release" if lock_tool.is_file() and "wait-release" in lock_tool.read_text() else
             f"while kill -0 {old} 2>/dev/null; do sleep 1; done")
-    return f"(cd {root} && printf started > {mark} && {wait} && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh)"
+    # After the transfer the outgoing primary may no longer run tools, so the
+    # successor closes it: the same verified watch, as soon as its session
+    # start has completed, instead of whenever an agent remembers to.
+    watch = f'{relay} --watch {root} "$HERDR_PANE_ID" {mark}'
+    close = (f"{{ {watch} >/dev/null 2>&1 || "
+             f"echo \"relay: the outgoing primary pane is still open; close it with: {watch}\" >&2; }}")
+    return f"(cd {root} && printf started > {mark} && {wait} && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh && {close})"
 
 
 def firstmate(mark, handoff):

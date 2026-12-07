@@ -313,6 +313,9 @@ done
             owner.unlink()
             _, error = successor.communicate(timeout=10)
             assert successor.returncode == 0 and starts.read_text() == 'started-session\n', error
+            # The successor then closes the outgoing pane itself; here no pane
+            # can be verified, so it says how to finish the closure.
+            assert 'outgoing primary pane is still open' in error and '--watch' in error, error
         else:
             _, error = successor.communicate(timeout=10)
             assert successor.returncode == 1 and not starts.exists(), 'a live owner at timeout never starts the session'
