@@ -1,8 +1,20 @@
 #!/usr/bin/env python3
-"""Stop hook: evaluate the current session against relay-lite thresholds."""
+"""Stop hook: evaluate the current session against relay-lite thresholds.
+
+relay-check [--json] [--supervisor] [--auto SECONDS] HOME
+
+With --auto SECONDS (register the hook with a timeout above SECONDS), a primary
+that reached its threshold is relayed by this hook itself: the turn's end is a
+safe point, and the hook runs inside the primary's own process tree, as the
+lock handover requires. The outgoing model is not asked to do anything, so a
+relay no longer waits for it to choose the relay over other work. An attempt
+that could not finish is reported to the model with the relay's own output and
+is not repeated for the same primary.
+"""
 import json
 import math
 import os
+import subprocess
 import sys
 
 TAIL_BYTES = 4 << 20
@@ -240,10 +252,89 @@ def evaluate(home, payload, supervisor=False):
         return result
 
 
+def ancestry(pid):
+    """This process's ancestors, from a portable ps listing; empty when unknown."""
+    try:
+        listing = subprocess.run(['ps', '-A', '-o', 'pid=,ppid='], capture_output=True, text=True,
+                                 timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    parent = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdigit() and fields[1].isdigit():
+            parent[int(fields[0])] = int(fields[1])
+    chain = set()
+    while pid > 1 and pid not in chain:
+        chain.add(pid)
+        pid = parent.get(pid, 0)
+    return chain
+
+
+def auto_relay(home, result, budget):
+    """Relay this primary from its Stop hook. Returns the hook's exit and message."""
+    fallback = f'Context is {result["used_tokens"]} tokens: relay now (relay skill).'
+    try:
+        with open(os.path.join(home, 'state/.lock')) as stream:
+            owner = int(stream.read().strip())
+    except (OSError, ValueError):
+        return 2, fallback
+    chain = ancestry(os.getpid())
+    if not chain:
+        return 2, fallback
+    if owner not in chain:
+        # The lock already passed to a successor: this session has nothing to relay.
+        return 0, ''
+    if not os.environ.get('HERDR_PANE_ID') or not result['harness'] or not result['model']:
+        return 2, fallback
+    record = os.path.join(home, 'state', f'relay-auto.{owner}.log')
+    if os.path.exists(record):
+        try:
+            with open(record, errors='replace') as stream:
+                earlier = stream.read()[-3000:]
+        except OSError:
+            earlier = ''
+        return 2, (f'{fallback} An automatic relay for this primary did not finish; its output, '
+                   f'with the successor to keep, is in {record}:\n{earlier}')
+    relay = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'relay')
+    effort = 'configured' if os.path.isfile(os.path.join(home, 'config/primary-effort')) else '-'
+    env = dict(os.environ, RELAY_START_SECONDS=str(max(60, min(600, budget - 120))))
+    try:
+        run = subprocess.run([relay, home, result['harness'], result['model'], effort], cwd=home, env=env,
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=budget)
+        code, output = run.returncode, (run.stdout or '') + (run.stderr or '')
+    except subprocess.TimeoutExpired as expired:
+        code = 124
+        output = ''.join(part.decode(errors='replace') if isinstance(part, bytes) else (part or '')
+                         for part in (expired.stdout, expired.stderr))
+        output += f'\nrelay-check: the relay did not finish within {budget}s'
+    except OSError as error:
+        code, output = 126, f'relay-check: cannot run {relay}: {error}'
+    if code == 0:
+        return 0, output
+    try:
+        with open(record, 'w') as stream:
+            stream.write(f'exit {code}\n{output}')
+    except OSError:
+        pass
+    return 2, (f'{fallback} The automatic relay exited {code}; keep its successor and follow the relay '
+               f'skill from "If it exits with status 1":\n{output[-3000:]}')
+
+
 def main():
     args = sys.argv[1:]
     json_output = '--json' in args
     supervisor = '--supervisor' in args
+    auto = None
+    if '--auto' in args:
+        at = args.index('--auto')
+        try:
+            auto = int(args[at + 1])
+        except (IndexError, ValueError):
+            return 0
+        del args[at:at + 2]
+        if auto < 120:
+            auto = None
     args = [arg for arg in args if arg not in ('--json', '--supervisor')]
     try:
         home = os.path.realpath(args[0])
@@ -275,6 +366,11 @@ def main():
                       'from this supervisor pane. Keep the same successor until its watch is verified.', file=sys.stderr)
             else:
                 print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff (current state only, at most 4096 bytes), run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
+        elif auto:
+            code, message = auto_relay(home, result, auto)
+            if message:
+                print(message, file=sys.stderr)
+            return code
         else:
             print(f'Context is {detail}: relay now (relay skill).', file=sys.stderr)
         return 2

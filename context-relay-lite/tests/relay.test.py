@@ -35,6 +35,52 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
         assert check(row, 290000, stop_hook_active=True).returncode == 0, 'never block twice in a row'
         assert check(row, 290000, cwd='/').returncode == 0, 'only the primary in its home'
 
+    # --auto: the Stop hook relays the primary itself, only from inside the lock owner's
+    # process tree, and reports an unfinished attempt instead of repeating it.
+    auto_dir = home / 'auto-bin'
+    auto_dir.mkdir()
+    shutil.copy(here / 'relay-check', auto_dir / 'relay-check')
+    calls = home / 'relay-calls'
+    (auto_dir / 'relay').write_text('#!/bin/sh\nprintf "%s|%s\\n" "$*" "$RELAY_START_SECONDS" >> "$RELAY_CALLS"\n'
+                                    'echo "relay output $RELAY_EXIT"\nexit "$RELAY_EXIT"\n')
+    (auto_dir / 'relay').chmod(0o755)
+    (home / 'state').mkdir(exist_ok=True)
+    (home / 'config/relay-lite.json').write_text(json.dumps({'threshold_tokens': 290000}))
+    transcript = home / 'session.jsonl'
+    transcript.write_text(json.dumps({'type': 'turn_context', 'payload': {'model': 'gpt-test'}}) + '\n'
+                          + json.dumps(codex_row) + '\n')
+    def auto(owner, exit_code, *, pane='w1:p2'):
+        (home / 'state/.lock').write_text(f'{owner}\n')
+        auto_env = {**env, 'RELAY_CALLS': str(calls), 'RELAY_EXIT': str(exit_code)}
+        auto_env.pop('HERDR_PANE_ID', None)
+        if pane:
+            auto_env['HERDR_PANE_ID'] = pane
+        payload = {'transcript_path': str(transcript), 'cwd': str(home), 'stop_hook_active': False}
+        return subprocess.run([sys.executable, str(auto_dir / 'relay-check'), '--auto', '300', str(home)],
+                              input=json.dumps(payload), env=auto_env, capture_output=True, text=True, timeout=30)
+    result = auto(os.getpid(), 0)
+    assert result.returncode == 0, result
+    assert calls.read_text() == f'{home} codex gpt-test -|180\n', calls.read_text()
+    result = auto(os.getpid(), 1)
+    assert result.returncode == 2 and 'exited 1' in result.stderr and 'relay output 1' in result.stderr, result
+    assert (home / f'state/relay-auto.{os.getpid()}.log').is_file(), 'an unfinished attempt left no record'
+    result = auto(os.getpid(), 0)
+    assert result.returncode == 2 and 'did not finish' in result.stderr, result
+    assert len(calls.read_text().splitlines()) == 2, 'an unfinished relay was attempted again'
+    (home / f'state/relay-auto.{os.getpid()}.log').unlink()
+    stranger = subprocess.Popen(['sleep', '30'])
+    try:
+        result = auto(stranger.pid, 0)
+    finally:
+        stranger.kill()
+        stranger.wait()
+    assert result.returncode == 0 and result.stderr == '', 'a session that does not own the lock relayed or spoke'
+    result = auto(os.getpid(), 0, pane='')
+    assert result.returncode == 2 and 'relay now' in result.stderr, 'outside Herdr the model is asked instead'
+    assert len(calls.read_text().splitlines()) == 2, result
+    calls.unlink()
+    (home / 'state/.lock').unlink()
+
     # Exercise each independent axis through the hook, with no inferred window.
     transcript = home / 'session.jsonl'
     config = home / 'config/relay-lite.json'
