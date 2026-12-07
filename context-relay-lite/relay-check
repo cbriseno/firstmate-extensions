@@ -106,11 +106,14 @@ def compactions(transcript):
 LEARNED = 'state/relay-lite-compaction.json'
 
 
-def learned_limit(home, harness, model, observed):
+def learned_limit(home, harness, model, observed, window=None):
     """Remember the lowest context at which HARNESS/MODEL compacted in this home.
 
     The relay must land before the harness compacts, so the effective token limit
-    is 90% of that point when it is lower than the configured one.
+    is 90% of that point when it is lower than the configured one. A harness
+    compacts relative to its context window, which a launch can set, so a point
+    is kept for the window it was seen with and binds only chats with that
+    window; a point without a known window binds only chats without one.
     """
     path = os.path.join(home, LEARNED)
     try:
@@ -120,7 +123,7 @@ def learned_limit(home, harness, model, observed):
             points = {}
     except (OSError, ValueError):
         points = {}
-    key = f'{harness}:{model}'
+    key = f'{harness}:{model}' + (f'@{int(window)}' if window else '')
     point = number(points.get(key))
     if observed and harness and model and (point is None or observed < point) \
             and os.path.isdir(os.path.dirname(path)):
@@ -224,9 +227,9 @@ def evaluate(home, payload, supervisor=False):
         learned = None
         if enabled:
             same = compacted_model in (None, model)
-            if not same:  # the point belongs to the model that compacted
+            if not same:  # the point belongs to the model that compacted, whose window is unknown
                 learned_limit(home, harness, compacted_model, compacted_at)
-            learned = learned_limit(home, harness, model, compacted_at if same else None)
+            learned = learned_limit(home, harness, model, compacted_at if same else None, window)
         if learned and limit is not None and limit > 0 and learned < limit:
             limit = learned
         result.update(threshold_tokens=limit, threshold_percent=percent,

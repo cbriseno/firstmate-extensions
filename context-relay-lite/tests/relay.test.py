@@ -189,9 +189,18 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     compacted = {'type': 'compacted', 'payload': {}}
     limits = {'worker': {'codex': {'tokens': 400, 'percent': 0}}}
     assert reached('worker', usage(60), limits, prefix=(context, usage(250), compacted, context))
-    assert json.loads(learned.read_text()) == {'codex:small': 250}
+    assert json.loads(learned.read_text()) == {'codex:small@1000': 250}
     assert reached('worker', usage(230), limits, prefix=(context,))  # 90% of 250
     assert not reached('worker', usage(220), limits, prefix=(context,))
+    # A chat with a larger window compacts later: neither that point nor one
+    # recorded without a window lowers its limit.
+    def wide(tokens):
+        return {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': {
+            'last_token_usage': {'input_tokens': tokens}, 'model_context_window': 4000}}}
+    assert not reached('worker', wide(300), limits, prefix=(context,))
+    learned.write_text(json.dumps({'codex:small@1000': 250, 'codex:small': 250}))
+    assert not reached('worker', wide(300), limits, prefix=(context,))
+    assert reached('worker', wide(400), limits, prefix=(context,))
     other = {'type': 'turn_context', 'payload': {'model': 'large'}}
     assert not reached('worker', usage(300), limits, prefix=(other,))
     off = {'worker': {'codex': {'tokens': 0, 'percent': 0}}}
