@@ -271,6 +271,27 @@ def ancestry(pid):
     return chain
 
 
+def mark_due(home, result):
+    """Record that this lock owner's relay is due, for Firstmate's tool-call reminder.
+
+    Firstmate's pre-tool hook reads state/.relay-due and, for that same owner,
+    puts the relay ahead of its pending-notice reminder, so the two hooks no
+    longer compete for the model's next step.
+    """
+    try:
+        with open(os.path.join(home, 'state/.lock')) as stream:
+            owner = int(stream.read().strip())
+    except (OSError, ValueError):
+        return
+    if owner not in ancestry(os.getpid()):
+        return
+    try:
+        with open(os.path.join(home, 'state/.relay-due'), 'w') as stream:
+            stream.write(f'{owner}\n{result["used_tokens"]}/{result["window_tokens"] or "unknown"}\n')
+    except OSError:
+        pass
+
+
 def auto_relay(home, result, budget):
     """Relay this primary from its Stop hook. Returns the hook's exit and message."""
     fallback = f'Context is {result["used_tokens"]} tokens: relay now (relay skill).'
@@ -367,12 +388,15 @@ def main():
             else:
                 print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff (current state only, at most 4096 bytes), run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
         elif auto:
+            mark_due(home, result)
             code, message = auto_relay(home, result, auto)
             if message:
                 print(message, file=sys.stderr)
             return code
         else:
-            print(f'Context is {detail}: relay now (relay skill).', file=sys.stderr)
+            mark_due(home, result)
+            print(f'Context is {detail}: relay now (relay skill). The relay comes before any pending '
+                  'notice or other work: the successor handles them.', file=sys.stderr)
         return 2
     return 0
 

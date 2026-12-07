@@ -78,6 +78,25 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     result = auto(os.getpid(), 0, pane='')
     assert result.returncode == 2 and 'relay now' in result.stderr, 'outside Herdr the model is asked instead'
     assert len(calls.read_text().splitlines()) == 2, result
+    # Without --auto the model is asked, and the due relay is marked for the lock
+    # owner only, so Firstmate's tool-call reminder can put it first.
+    (home / 'state/.relay-due').unlink(missing_ok=True)
+    (home / 'state/.lock').write_text(f'{os.getpid()}\n')
+    payload = {'transcript_path': str(transcript), 'cwd': str(home), 'stop_hook_active': False}
+    asked = subprocess.run([sys.executable, str(auto_dir / 'relay-check'), str(home)], input=json.dumps(payload),
+                           env=env, capture_output=True, text=True, timeout=30)
+    assert asked.returncode == 2 and 'before any pending notice' in asked.stderr, asked
+    assert (home / 'state/.relay-due').read_text().split('\n')[0] == str(os.getpid()), 'the due relay was not marked'
+    (home / 'state/.relay-due').unlink()
+    stranger = subprocess.Popen(['sleep', '30'])
+    try:
+        (home / 'state/.lock').write_text(f'{stranger.pid}\n')
+        subprocess.run([sys.executable, str(auto_dir / 'relay-check'), str(home)], input=json.dumps(payload),
+                       env=env, capture_output=True, text=True, timeout=30)
+    finally:
+        stranger.kill()
+        stranger.wait()
+    assert not (home / 'state/.relay-due').exists(), 'a session that does not own the lock marked a relay'
     calls.unlink()
     (home / 'state/.lock').unlink()
 
