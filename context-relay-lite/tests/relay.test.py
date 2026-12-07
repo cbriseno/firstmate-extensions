@@ -293,7 +293,7 @@ done
     start_command = re.search(r'`(.*)`', prompt, re.S).group(1)
     assert 'fm-lock.sh wait-release' in start_command and 'kill -0' not in start_command, start_command
     assert f'command={start_command}' in next((home / 'state').glob('relay-launch.*')).read_text().splitlines()
-    assert 'state/.lock' in prompt and 'captain' in prompt, 'the successor is told what to do with a live owner'
+    assert 'state/.lock' in prompt and 'closes your pane' in prompt, 'the successor is told what to do with a live owner'
     state = home / 'state'
     wait_calls, starts, owner = state / 'wait-calls', state / 'session-starts', state / 'owner-live'
     for scenario in ('owner exits', 'owner stays live'):
@@ -302,7 +302,13 @@ done
         (state / 'wait-timeout').unlink(missing_ok=True)
         if scenario == 'owner stays live':
             (state / 'wait-timeout').write_text('1')
-        successor = subprocess.Popen(['bash', '-c', start_command], env=env, stdout=subprocess.PIPE,
+        successor_env = env
+        if scenario == 'owner stays live':
+            # The successor's own pane, which holds no lock here.
+            successor_env = {**env, 'HERDR_PANE_ID': 'new-pane'}
+            (state / '.lock').write_text('999999999\n')
+            log.write_text('')
+        successor = subprocess.Popen(['bash', '-c', start_command], env=successor_env, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, text=True)
         for _ in range(30):
             if wait_calls.exists(): break
@@ -327,6 +333,15 @@ done
             _, error = successor.communicate(timeout=10)
             assert successor.returncode == 1 and not starts.exists(), 'a live owner at timeout never starts the session'
             assert 'safe recovery' in error and 'pid 123' in error, error
+            # The expired wait retires the attempt and closes the idle successor pane.
+            assert 'attempt is retired' in error and 'closes now' in error, error
+            assert not any(state.glob('relay-start.*')) and not any(state.glob('relay-launch.*')), \
+                'the retired attempt left its start mark or launch record'
+            for _ in range(80):
+                if 'pane close new-pane' in log.read_text(): break
+                time.sleep(0.1)
+            assert 'pane close new-pane --session test-relay' in log.read_text(), log.read_text()
+            (state / '.lock').unlink()
         owner.unlink(missing_ok=True)
         (state / 'wait-timeout').unlink(missing_ok=True)
     # A Firstmate without wait-release keeps the previous wait on the outgoing pid.

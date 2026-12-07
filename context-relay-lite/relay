@@ -173,7 +173,7 @@ else
     start_command= ready_command=
     if [ "$supervisor" = 0 ]; then
       start_command=$(python3 "$relay_helper" native-command "$home" "$started" "$old")
-      prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started, then waits for the live owner recorded in the session lock to release it. If it exits with a lock owner and a safe recovery, report that owner and recovery to the captain through the configured route; never delete state/.lock while that owner is live, and only start the session when the native wait succeeds. Then read the stow result and current state, and keep every pending item."
+      prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started, then waits for the live owner recorded in the session lock to release it. If the wait expires, the command retires this relay attempt and closes your pane: do nothing else. Never delete state/.lock while its owner is live, and only start the session when the native wait succeeds. Then read the stow result and current state, and keep every pending item."
     else
       fm_home=
       language=${FM_LANGUAGE:-}

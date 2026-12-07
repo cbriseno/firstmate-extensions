@@ -140,7 +140,11 @@ def native_command(home, marker, predecessor=None):
     # so a detached closer waits for that proof and closes at once.
     helper, = quote(Path(__file__))
     close = f'python3 {helper} close-after-ack {root} "$HERDR_PANE_ID" {mark} {old}'
-    return f"(cd {root} && printf started > {mark} && {wait} && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh && {close})"
+    # A lock wait that expires leaves nothing for this pane to do, so it retires
+    # the attempt and closes instead of sitting idle.
+    abandon = f'python3 {helper} abandon {root} "$HERDR_PANE_ID" {mark}'
+    return (f"(cd {root} && printf started > {mark} && {{ {wait} || {{ {abandon}; exit 1; }}; }} && "
+            f"FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh && {close})")
 
 
 def close_after_ack(home, pane, marker, predecessor):
@@ -192,6 +196,47 @@ def close_after_ack(home, pane, marker, predecessor):
         print(f"relay: the outgoing primary pane is still open; close it with: {by_hand}", flush=True)
     else:
         print("relay: closed the outgoing primary pane", flush=True)
+    os._exit(0)
+
+
+def abandon(home, pane, marker):
+    """Retire a primary relay whose successor gave up waiting for the lock.
+
+    The lock wait expires only while another live session still owns the lock,
+    so the outgoing primary stays and its relay check asks again when its
+    context needs it. The successor removes the attempt's start mark, launch
+    record and open primary action, then closes its own pane, unless that pane
+    holds the lock.
+    """
+    mark = Path(marker)
+    if mark.parent.name != "state" or not mark.name.startswith("relay-start.") or not mark.is_file():
+        return 1
+    action(mark, "", "resolve")
+    for record in list(launch_records(mark)):
+        record.unlink(missing_ok=True)
+    mark.unlink(missing_ok=True)
+    session = os.environ.get("HERDR_SESSION") or "default"
+    try:
+        owner = int((mark.parent / ".lock").read_text().strip())
+        holds_lock = belongs(process_table(timeout=5), owner, pane_shell(session, pane, time.monotonic() + 5))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        holds_lock = True
+    if holds_lock:
+        print("relay: this relay attempt is retired; this pane stays open because its lock "
+              "ownership could not be ruled out", file=sys.stderr)
+        return 0
+    print("relay: the outgoing primary kept the session lock, so this relay attempt is retired and "
+          "this pane closes now. Do nothing else: the outgoing primary stays and relays again "
+          "when its context needs it.", file=sys.stderr)
+    sys.stderr.flush()
+    if os.fork():
+        return 0
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    for stream in (0, 1, 2):
+        os.dup2(devnull, stream)
+    time.sleep(2)
+    subprocess.run(["herdr", "pane", "close", pane, "--session", session], timeout=15)
     os._exit(0)
 
 
@@ -656,6 +701,8 @@ if __name__ == "__main__":
         sys.exit(close(*args[1:]))
     if args[0] == "close-after-ack":
         sys.exit(close_after_ack(*args[1:]))
+    if args[0] == "abandon":
+        sys.exit(abandon(*args[1:]))
     try:
         sys.exit(watch(*args))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
