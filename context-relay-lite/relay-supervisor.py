@@ -135,12 +135,64 @@ def native_command(home, marker, predecessor=None):
     wait = ("bin/fm-lock.sh wait-release" if lock_tool.is_file() and "wait-release" in lock_tool.read_text() else
             f"while kill -0 {old} 2>/dev/null; do sleep 1; done")
     # After the transfer the outgoing primary may no longer run tools, so the
-    # successor closes it: the same verified watch, as soon as its session
-    # start has completed, instead of whenever an agent remembers to.
-    watch = f'{relay} --watch {root} "$HERDR_PANE_ID" {mark}'
-    close = (f"{{ {watch} >/dev/null 2>&1 || "
-             f"echo \"relay: the outgoing primary pane is still open; close it with: {watch}\" >&2; }}")
+    # successor closes it. The verified watch needs the successor's native
+    # acknowledgement of its pending wakes, which comes after its session start,
+    # so a detached closer waits for that proof and closes at once.
+    helper, = quote(Path(__file__))
+    close = f'python3 {helper} close-after-ack {root} "$HERDR_PANE_ID" {mark} {old}'
     return f"(cd {root} && printf started > {mark} && {wait} && FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh && {close})"
+
+
+def close_after_ack(home, pane, marker, predecessor):
+    """Close the outgoing primary once the successor acknowledged its wakes.
+
+    The proof is line 5 of the predecessor's retirement record, which only the
+    successor's wake drain and acknowledgement write. The closer detaches, reads
+    that one file each second without starting a process, then runs the same
+    verified watch. Its outcome, or the exact command to finish by hand, goes
+    to state/.relay-close.log. RELAY_CLOSE_WAIT_SECONDS bounds the wait
+    (default 1800).
+    """
+    mark = Path(marker)
+    record = mark.parent / f".lock-retired.{predecessor}"
+    log = mark.parent / ".relay-close.log"
+    watch_command = [str(Path(__file__).parent / "relay"), "--watch", home, pane, marker]
+    by_hand = shlex.join(watch_command)
+    try:
+        limit = int(os.environ.get("RELAY_CLOSE_WAIT_SECONDS", "1800"))
+    except ValueError:
+        limit = 1800
+    print("relay: the outgoing primary pane closes as soon as you acknowledge your pending wakes "
+          f"(outcome in {log})", file=sys.stderr)
+    sys.stderr.flush()
+    if os.fork():
+        return 0
+    os.setsid()
+    with open(log, "w") as out:
+        os.dup2(out.fileno(), 1)
+        os.dup2(out.fileno(), 2)
+    devnull = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(devnull, 0)
+    deadline = time.monotonic() + limit
+    while mark.exists() and time.monotonic() < deadline:
+        try:
+            proof = record.read_text().splitlines()[4:5]
+        except OSError:
+            proof = []
+        if proof in (["acknowledged"], ["empty"]):
+            break
+        time.sleep(1)
+    else:
+        if mark.exists():
+            print(f"relay: no acknowledgement after {limit}s; the outgoing primary pane is still open; "
+                  f"close it with: {by_hand}", flush=True)
+        os._exit(0)
+    result = subprocess.run(watch_command, stdin=subprocess.DEVNULL)
+    if result.returncode:
+        print(f"relay: the outgoing primary pane is still open; close it with: {by_hand}", flush=True)
+    else:
+        print("relay: closed the outgoing primary pane", flush=True)
+    os._exit(0)
 
 
 def firstmate(mark, handoff):
@@ -581,6 +633,8 @@ if __name__ == "__main__":
         sys.exit(0)
     if args[0] == "close":
         sys.exit(close(*args[1:]))
+    if args[0] == "close-after-ack":
+        sys.exit(close_after_ack(*args[1:]))
     try:
         sys.exit(watch(*args))
     except (OSError, ValueError, subprocess.SubprocessError) as error:

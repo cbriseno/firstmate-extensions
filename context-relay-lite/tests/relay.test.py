@@ -283,7 +283,7 @@ done
     (home / 'bin/fm-session-start.sh').write_text('#!/usr/bin/env bash\necho started-session >> "$RELAY_HOME/state/session-starts"\n')
     for name in ('fm-lock.sh', 'fm-session-start.sh'): (home / 'bin' / name).chmod(0o755)
     run_file = home / 'run-command'
-    env.update(FAKE_PID='99999999', HERDR_RUN_FILE=str(run_file), FAKE_AGENT='claude',
+    env.update(FAKE_PID='99999999', HERDR_RUN_FILE=str(run_file), FAKE_AGENT='claude', RELAY_CLOSE_WAIT_SECONDS='1',
                FAKE_SCREEN=str(here / 'tests/startup-dialogs/claude.txt'))
     log.write_text('')
     result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
@@ -313,9 +313,16 @@ done
             owner.unlink()
             _, error = successor.communicate(timeout=10)
             assert successor.returncode == 0 and starts.read_text() == 'started-session\n', error
-            # The successor then closes the outgoing pane itself; here no pane
-            # can be verified, so it says how to finish the closure.
-            assert 'outgoing primary pane is still open' in error and '--watch' in error, error
+            # The successor then closes the outgoing pane itself once it has
+            # acknowledged its wakes. Here no acknowledgement arrives, so the
+            # detached closer's log gives the exact command to finish.
+            assert 'closes as soon as you acknowledge' in error, error
+            close_log = state / '.relay-close.log'
+            for _ in range(50):
+                if close_log.exists() and 'still open' in close_log.read_text(): break
+                time.sleep(0.1)
+            assert 'still open' in close_log.read_text() and '--watch' in close_log.read_text(), close_log.read_text()
+            close_log.unlink()
         else:
             _, error = successor.communicate(timeout=10)
             assert successor.returncode == 1 and not starts.exists(), 'a live owner at timeout never starts the session'
