@@ -270,7 +270,7 @@ def close(session, outgoing, incoming, marker, role, *proof):
             expected = (outgoing, int(proof[0]), proof[1])
             try:
                 old_shell = pane_shell(session, outgoing, time.monotonic() + 2)
-                if (primary_launch(mark, incoming, outgoing) != expected
+                if (primary_launch(mark, incoming, outgoing, session=session) != expected
                         or not original_process(process_table(timeout=2), old_shell, *expected[1:])):
                     return 75
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
@@ -312,18 +312,24 @@ def retire(session, outgoing, incoming, marker, *proof):
                            stdin=subprocess.DEVNULL, start_new_session=True)
 
 
-def primary_launch(mark, incoming, outgoing=None):
-    launches = []
-    for record in launch_records(mark):
-        try:
-            pane, role, pid, stamp = base64.urlsafe_b64decode(record.suffix[1:] + "===").decode().split("\0")
-        except ValueError:
-            continue
-        lines = record.read_text().splitlines()
-        if (pane != incoming and (outgoing is None or pane == outgoing) and role == "0"
-                and pid.isdecimal() and lines[:3] == [incoming, str(mark), stamp]):
-            launches.append((pane, int(pid), stamp))
-    return launches[0] if len(launches) == 1 else None
+def primary_launch(mark, incoming, outgoing=None, *, session=None):
+    session = session or os.environ.get("HERDR_SESSION") or "default"
+    records = list(launch_records(mark))
+    if len(records) != 1:
+        return None
+    record = records[0]
+    try:
+        pane, role, pid, stamp = base64.urlsafe_b64decode(record.suffix[1:] + "===").decode().split("\0")
+    except ValueError:
+        return None
+    lines = record.read_text().splitlines()
+    # Older attempts lack a session field and still use native pane/process proof.
+    sessions = [line for line in lines[3:] if line.startswith("session=")]
+    if (pane != incoming and (outgoing is None or pane == outgoing) and role == "0"
+            and sessions in ([], [f"session={session}"])
+            and pid.isdecimal() and lines[:3] == [incoming, str(mark), stamp]):
+        return pane, int(pid), stamp
+    return None
 
 
 def original_process(processes, shell, pid, stamp):
@@ -487,6 +493,10 @@ def watch(seconds, *args):
     verify = observe if len(args) == 6 else observe_primary
     outgoing, pane, marker, *options = args
     mark = Path(marker)
+    if verify is observe_primary and primary_launch(mark, pane, outgoing) is None:
+        print("relay: marker, destination and outgoing pane do not identify a unique attempt in this session",
+              file=sys.stderr)
+        return 2
     handoff = options[0] if verify is observe else ""
     home, state, _ = firstmate(mark, handoff)
     record = next(launch_records(mark), None) if home and (home / "bin/fm-primary-action.sh").is_file() else None
@@ -559,7 +569,8 @@ if __name__ == "__main__":
     if args[0] == "primary-outgoing":
         launch = primary_launch(Path(args[1]), args[2])
         if launch is None:
-            sys.exit("relay: no unique primary launch for this successor")
+            print("relay: no unique primary launch for this successor", file=sys.stderr)
+            sys.exit(2)
         print(launch[0])
         sys.exit(0)
     if args[0] == "close":

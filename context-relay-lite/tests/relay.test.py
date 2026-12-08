@@ -187,6 +187,8 @@ elif command == 'get':
     print(json.dumps({'result': {'pane': {'agent': os.environ['FAKE_AGENT'], 'agent_status': os.environ['FAKE_STATUS']}}}))
 elif command == 'read':
     print(Path(os.environ['FAKE_SCREEN']).read_text())
+elif command == 'run' and os.environ.get('FAKE_REJECT_RUN'):
+    sys.exit(1)
 elif command == 'run' and os.environ.get('HERDR_RUN_FILE'):
     Path(os.environ['HERDR_RUN_FILE']).write_text(sys.argv[4])
     if os.environ['FAKE_STARTED'] == 'yes':
@@ -199,7 +201,31 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
                FAKE_STATUS='working', RELAY_WAIT_SECONDS='1', RELAY_HOME=str(home), FAKE_STARTED='yes',
                FAKE_START='Mon Nov 16 11:00:00 2026', PYTHONPATH=str(fake),
                FAKE_SHELL_PID=str(os.getpid()), HERDR_SESSION='test-relay')
-    command = ['bash', str(here / 'relay'), str(home)]
+    relay = ['bash', str(here / 'relay')]
+    command = relay + ['--launch', str(home)]
+    # A caller authorized to continue must present the old marker and pane.
+    # The former positional command otherwise launches whenever that attempt is absent.
+    resume_env = {**env, 'FAKE_AGENT': 'codex', 'FAKE_SCREEN': str(here / 'tests/startup-dialogs/codex.txt')}
+    denied = subprocess.run(relay + [str(home), 'codex', '-', '-'],
+                            env=resume_env, capture_output=True, text=True, timeout=10)
+    assert denied.returncode == 2 and 'separate authority' in denied.stderr, denied
+    assert not log.exists() and not (home / 'state').exists()
+
+    args = command + ['codex', '-', '-']
+    failed = subprocess.run(args, env={**resume_env, 'FAKE_REJECT_RUN': '1'},
+                            capture_output=True, text=True, timeout=10)
+    assert failed.returncode == 1, failed
+    assert 'pane close new-pane --session test-relay' in log.read_text()
+    assert not list((home / 'state').glob('relay-*'))
+    failed = subprocess.run(args, env={**resume_env, 'FAKE_REJECT_RUN': '1', 'FAKE_REJECT_CLOSE': '1'},
+                            capture_output=True, text=True, timeout=10)
+    assert failed.returncode == 1 and 'retaining this attempt' in failed.stderr, failed
+    retained = next((home / 'state').glob('relay-launch.*'))
+    mark = Path(retained.read_text().splitlines()[1])
+    assert mark.is_file() and '--watch' in failed.stderr and str(mark) in failed.stderr, failed
+    assert not (home / 'state/relay-launch.lock').exists()
+    retained.unlink()
+    mark.unlink()
     for index, (harness, flag) in enumerate((('claude', '--effort high'), ('codex', '--no-daemon -m m1 -c model_reasoning_effort=high'))):
         env['FAKE_PID'] = str(4242 + index)
         log.write_text('')
@@ -325,13 +351,39 @@ done
     launch = next(lines for record in state.glob('relay-launch.*')
                   if (lines := record.read_text().splitlines())[1] == shlex.split(watch1)[-1])
     assert [line for line in launch[3:] if line.startswith('thread=')] == ['thread=outgoing-fixture']
+    assert 'session=test-relay' in launch
     assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 1, log.read_text()
     assert sum(line.startswith('pane run ') for line in log.read_text().splitlines()) == 1, log.read_text()
+    watch = ['bash', *shlex.split(watch1)]
+    mark = Path(watch[-1])
+    wrong_mark = mark.with_name('relay-start.unrelated')
+    wrong_mark.touch()
+    log.write_text('')
+    for invalid, scope in (
+        (watch[:-2] + ['different-pane', str(mark)], {}),
+        (watch[:-1] + [str(wrong_mark)], {}),
+        (watch, {'HERDR_PANE_ID': 'different-pane'}),
+        (watch, {'HERDR_SESSION': 'different-session'}),
+    ):
+        denied = subprocess.run(invalid, env={**env, **scope}, capture_output=True, text=True, timeout=10)
+        assert denied.returncode == 2 and 'unique attempt' in denied.stderr, denied
+        assert not log.read_text() and mark.exists() and wrong_mark.exists()
+    wrong_mark.unlink()
+    ambiguous = state / 'relay-launch.duplicate'
+    ambiguous.write_text('\n'.join(['different-pane', *launch[1:]]) + '\n')
+    denied = subprocess.run(watch, env=env, capture_output=True, text=True, timeout=10)
+    assert denied.returncode == 2 and 'unique attempt' in denied.stderr and not log.read_text(), denied
+    ambiguous.unlink()
+    resumed = subprocess.run(watch, env=env, capture_output=True, text=True, timeout=10)
+    assert resumed.returncode == 1 and watch1 in resumed.stderr and mark.exists(), resumed
+    assert 'pane split' not in log.read_text() and 'pane run' not in log.read_text()
+
     # PID reuse with a different process start is a later relay.
     env['FAKE_START'] = 'Mon Nov 16 12:00:00 2026'
+    log.write_text('')
     later = subprocess.run(args, env=env, capture_output=True, text=True, timeout=10)
     assert later.returncode == 1 and watch1 not in later.stderr
-    assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 2
+    assert sum(line.startswith('pane split ') for line in log.read_text().splitlines()) == 1
     for mark in (home / 'state').glob('relay-start.*'): mark.unlink()
     env['FAKE_PID'] = '6000'
     env['FAKE_START'] = 'Mon Nov 16 11:00:00 2026'
@@ -447,7 +499,8 @@ done
     handoff = home / 'handoff.md'
     handoff.write_text('Pending supervision item\n')
     mark = home / 'state/relay-start.supervisor'
-    with subprocess.Popen(['sleep', '60']) as old_vigilance, subprocess.Popen(['sleep', '60']) as new_vigilance:
+    with subprocess.Popen(['cat'], stdin=subprocess.PIPE) as old_vigilance, \
+         subprocess.Popen(['cat'], stdin=subprocess.PIPE) as new_vigilance:
         old_start = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(old_vigilance.pid)],
                                             env={**env, 'LC_ALL': 'C', 'TZ': 'UTC'}, text=True).rstrip('\n')
         watch = ['bash', str(here / 'relay'), '--watch-supervisor', str(home), 'new-pane',
