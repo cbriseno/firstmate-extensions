@@ -181,6 +181,16 @@ def close_after_ack(home, pane, marker, predecessor):
     print(f"relay: the outgoing primary pane closes as soon as {when} "
           f"(outcome in {log})", file=sys.stderr)
     sys.stderr.flush()
+    # Detaching reparents the closer, so the watch can no longer see that the
+    # lock owner started it. Record the owner's identity while that holds.
+    vouch = ""
+    try:
+        owner = int((mark.parent / ".lock").read_text().strip())
+        processes = process_table(timeout=5)
+        if belongs(processes, os.getpid(), owner):
+            vouch = f"{owner} {processes[owner][1]}"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
     if os.fork():
         return 0
     os.setsid()
@@ -203,7 +213,8 @@ def close_after_ack(home, pane, marker, predecessor):
             print(f"relay: no acknowledgement after {limit}s; the outgoing primary pane is still open; "
                   f"close it with: {by_hand}", flush=True)
         os._exit(0)
-    result = subprocess.run(watch_command, stdin=subprocess.DEVNULL)
+    result = subprocess.run(watch_command, stdin=subprocess.DEVNULL,
+                            env={**os.environ, "RELAY_SUCCESSOR_OWNER": vouch})
     if result.returncode:
         print(f"relay: the outgoing primary pane is still open; close it with: {by_hand}", flush=True)
     else:
@@ -493,7 +504,11 @@ def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline)
     ack_installed = (home / "bin/fm-lock-transfer-ack-lib.sh").is_file()
     native_transfer = not release_receipt and transfer_installed and ack_installed
     outgoing_caller = belongs(processes, os.getpid(), outgoing_shell)
-    successor_caller = (native_transfer or release_receipt) and belongs(processes, os.getpid(), owner)
+    # The detached closer (close-after-ack) carries the lock owner it
+    # descended from before it detached.
+    vouched = os.environ.get("RELAY_SUCCESSOR_OWNER") == f"{owner} {processes.get(owner, (None, None))[1]}"
+    successor_caller = ((native_transfer or release_receipt)
+                        and (belongs(processes, os.getpid(), owner) or vouched))
     if not (outgoing_caller or successor_caller):
         return 75
     if native_transfer and outgoing_caller and belongs(processes, owner, outgoing_shell):

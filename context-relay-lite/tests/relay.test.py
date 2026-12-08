@@ -606,6 +606,34 @@ done
                                         capture_output=True, timeout=8)
                 assert result.returncode == 0 and 'pane close old-pane --session test-relay' in log.read_text(), result
                 assert not mark.exists() and not record.exists() and successor.poll() is None
+            # The successor's detached closer descends from neither pane. Only
+            # the lock owner's exact identity, verified before it detached,
+            # lets it finish the relay from the successor's pane.
+            utc = {**os.environ, 'LC_ALL': 'C', 'TZ': 'UTC'}
+            owner_stamp = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(successor.pid)],
+                                                  env=utc, text=True).strip()
+            with subprocess.Popen(['sleep', '30']) as outgoing:
+                try:
+                    out_stamp = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(outgoing.pid)],
+                                                        env=utc, text=True).rstrip('\n')
+                    key = f'old-pane\x000\x00{outgoing.pid}\x00{out_stamp}'.encode()
+                    detached_record = state / f'relay-launch.{base64.urlsafe_b64encode(key).decode().rstrip("=")}'
+                    detached = {**direct, 'FAKE_SHELL_PID': str(outgoing.pid), 'HERDR_PANE_ID': 'new-pane'}
+                    for vouch in ('', f'{successor.pid} different start', f'{successor.pid} {owner_stamp}'):
+                        detached_record.write_text(f'new-pane\n{mark}\n{out_stamp}\n')
+                        mark.write_bytes(kept[1])
+                        log.write_text('')
+                        accepted = vouch.endswith(owner_stamp)
+                        run_env = {**detached, 'RELAY_SUCCESSOR_OWNER': vouch}
+                        if accepted:
+                            run_env['RELAY_WAIT_SECONDS'] = '12'
+                        result = subprocess.run(watch, env=run_env, capture_output=True, text=True, timeout=30)
+                        closed = 'pane close old-pane --session test-relay' in log.read_text()
+                        assert (result.returncode == 0 and closed) if accepted else (result.returncode == 1 and not closed), \
+                            (vouch, result)
+                    assert not mark.exists() and not detached_record.exists()
+                finally:
+                    outgoing.terminate()
         finally:
             for name in ('fm-lock.sh', 'fm-lock-transfer.sh', 'fm-lock-transfer-ack-lib.sh'):
                 (fake / name).unlink(missing_ok=True)
