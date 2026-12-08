@@ -559,9 +559,14 @@ done
             (fake / 'fm-lock.sh').write_text(
                 '#!/usr/bin/env bash\n[ "$1" = transfer-ack ] && [ "$2" = "$EXPECTED_MARK" ] && '
                 '[ "$3" = "$EXPECTED_OWNER" ] || exit 2\n'
+                'drained=0\nif [ "${!#}" = --drained ]; then\n'
+                '  [ -n "${DRAINED_SUPPORTED:-}" ] || exit 2\n'
+                '  drained=1; set -- "${@:1:$(($# - 1))}"\nfi\n'
                 'if [ -n "${BOUND_RECEIPT:-}" ]; then\n'
                 '  [ "$#" = 5 ] && [ "$4" = --release-receipt ] && [ "$5" = "$BOUND_RECEIPT" ] || exit 2\n'
-                'else\n  [ "$#" = 3 ] || exit 2\nfi\nprintf "%s\\n" "$NATIVE_ACK"\n')
+                'else\n  [ "$#" = 3 ] || exit 2\nfi\n'
+                'if [ "$drained" = 1 ] && [ "$NATIVE_ACK" = "pending 5" ]; then echo drained; exit 0; fi\n'
+                'printf "%s\\n" "$NATIVE_ACK"\n')
             proof.update(EXPECTED_MARK=str(mark), EXPECTED_OWNER=str(successor.pid))
             for unproved in ('', 'pending 5', 'acknowledged extra'):
                 retained = subprocess.run(watch, env={**proof, 'NATIVE_ACK': unproved},
@@ -590,7 +595,10 @@ done
                 if rejected is shared_watch:
                     assert '--release-receipt ' in retained.stderr and 'release\\ evidence/' in retained.stderr
                 assert kept == (record.read_bytes(), mark.read_bytes(), (state / '.wake-queue').read_bytes())
-            for continuation, native_proof in ((watch, direct), (shared_watch, shared)):
+            # A Firstmate that proves the successor's first drain closes on it;
+            # an older one, which refuses --drained, still needs the ack.
+            drained = {**direct, 'NATIVE_ACK': 'pending 5', 'DRAINED_SUPPORTED': '1'}
+            for continuation, native_proof in ((watch, direct), (shared_watch, shared), (watch, drained)):
                 record.write_bytes(kept[0])
                 mark.write_bytes(kept[1])
                 log.write_text('')

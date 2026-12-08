@@ -147,11 +147,21 @@ def native_command(home, marker, predecessor=None):
             f"FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh && {close})")
 
 
+def drained_proof_supported(home):
+    try:
+        return "--drained" in (Path(home) / "bin/fm-lock.sh").read_text()
+    except OSError:
+        return False
+
+
 def close_after_ack(home, pane, marker, predecessor):
-    """Close the outgoing primary once the successor acknowledged its wakes.
+    """Close the outgoing primary once the successor drained its wakes.
 
     The proof is line 5 of the predecessor's retirement record, which only the
-    successor's wake drain and acknowledgement write. The closer detaches, reads
+    successor's wake drain and acknowledgement write. A Firstmate whose
+    transfer-ack takes --drained also accepts the drain's pending proof: the
+    retired session cannot drain, and unacknowledged wakes stay queued. The
+    closer detaches, reads
     that one file each second without starting a process, then runs the same
     verified watch. Its outcome, or the exact command to finish by hand, goes
     to state/.relay-close.log. RELAY_CLOSE_WAIT_SECONDS bounds the wait
@@ -166,7 +176,9 @@ def close_after_ack(home, pane, marker, predecessor):
         limit = int(os.environ.get("RELAY_CLOSE_WAIT_SECONDS", "1800"))
     except ValueError:
         limit = 1800
-    print("relay: the outgoing primary pane closes as soon as you acknowledge your pending wakes "
+    drained = drained_proof_supported(home)
+    when = "your first wake drain runs" if drained else "you acknowledge your pending wakes"
+    print(f"relay: the outgoing primary pane closes as soon as {when} "
           f"(outcome in {log})", file=sys.stderr)
     sys.stderr.flush()
     if os.fork():
@@ -183,7 +195,7 @@ def close_after_ack(home, pane, marker, predecessor):
             proof = record.read_text().splitlines()[4:5]
         except OSError:
             proof = []
-        if proof in (["acknowledged"], ["empty"]):
+        if proof in (["acknowledged"], ["empty"]) or (drained and proof and proof[0].startswith("pending ")):
             break
         time.sleep(1)
     else:
@@ -501,11 +513,18 @@ def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline)
         operation = ["transfer-ack", str(mark), str(owner)]
         if release_receipt:
             operation.extend(("--release-receipt", release_receipt))
+        # The successor's first drain suffices where Firstmate can prove it.
+        # An older Firstmate refuses the extra argument as usage (exit 2).
         result = subprocess.run(
-            ["bash", str(home / "bin/fm-lock.sh"), *operation],
+            ["bash", str(home / "bin/fm-lock.sh"), *operation, "--drained"],
             env=env, capture_output=True, text=True, timeout=remaining(deadline),
         )
-        if result.returncode or result.stdout not in ("acknowledged\n", "empty\n"):
+        if result.returncode == 2:
+            result = subprocess.run(
+                ["bash", str(home / "bin/fm-lock.sh"), *operation],
+                env=env, capture_output=True, text=True, timeout=remaining(deadline),
+            )
+        if result.returncode or result.stdout not in ("acknowledged\n", "empty\n", "drained\n"):
             return 75
     elif transfer_installed or ack_installed or (state / f".lock-retired.{old_pid}").is_file():
         return 75
@@ -642,9 +661,9 @@ def watch(seconds, *args):
             result = 75
         if result is TRANSFERRED:
             # The successor owns the lock now and closes this pane itself once it
-            # has acknowledged its wakes (close-after-ack): nothing is left here.
+            # has drained its wakes (close-after-ack): nothing is left here.
             print(f"relay: the session lock passed to the successor in pane {pane}. You are no longer "
-                  "the primary: stop now. The successor closes this pane once it has acknowledged "
+                  "the primary: stop now. The successor closes this pane once it has drained "
                   "its pending wakes.", file=sys.stderr)
             return 0
         if result is TRANSFER_REFUSED:

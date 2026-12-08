@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Primary relay: the successor closes the outgoing pane once its first wake drain has run, instead of waiting until it acknowledges every presented wake. This needs a Firstmate whose `fm-lock.sh transfer-ack` takes `--drained`; older installs keep the acknowledgement wait. The retired session cannot drain, and unacknowledged wakes stay queued.
 - Primary relay: the successor waits for the live owner recorded in the session lock (`fm-lock.sh wait-release`) instead of the pane's foreground process, so a different live holder no longer makes startup refuse at once; on timeout it names the owner and the safe recovery. Older Firstmate installs without `wait-release` keep the previous wait.
 - Supervisor relay for Firstmate's overseer: limit from `relay_tokens` in the home's `config/overseer`, successor prompt in the installation language pointing at its contract, outgoing vigilance may already be finished, handoff capped at 4096 bytes with the relay log in `relay-history.md`.
 
