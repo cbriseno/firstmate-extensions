@@ -130,7 +130,11 @@ rollback. Re-run is idempotent. Keep the private receipt and backup while prepar
 A config toggle never reports effective speckit unless project verification succeeds.
 
 Only five restricted stages are projected to `.agents/skills` and `.claude/skills`:
-specify, clarify, plan, tasks and analyze. Templates, local helpers, integration
+specify, clarify, plan, tasks and analyze. When one of these skill directories is
+a direct relative symlink to the other, the dry-run shows the shared files once
+and records the link in `skill_aliases`. Preparation, verification and rollback
+preserve the link. Links for unrelated skills are left alone.
+Templates, local helpers, integration
 metadata and the upstream license go under `.specify`. Existing constitution is
 retained. There are no extensions, presets, automatic workflows/handoffs, Git
 branch/commit operations, task-to-issue commands, hidden CLI downloads or remote writes.

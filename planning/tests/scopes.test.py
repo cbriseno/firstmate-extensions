@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 CLI = ROOT / 'bin/fm-extension'
@@ -180,6 +182,143 @@ class Scopes(unittest.TestCase):
         path.symlink_to(target)
         self.assertIn('Symlink', self.preview(ok=False))
         self.assertEqual(target.read_text(), 'private')
+
+    def test_shared_skills_with_versioned_link_round_trip(self):
+        for source, peer in (('.claude', '.agents'), ('.agents', '.claude')):
+            with self.subTest(source=source):
+                self.project = self.base / source
+                shared = self.project / peer / 'skills'
+                shared.mkdir(parents=True)
+                alias = self.project / source / 'skills'
+                alias.parent.mkdir()
+                alias.symlink_to(f'../{peer}/skills')
+                authored = self.project / '.claude/mods/firstmate-calm/SKILL.md'
+                authored.parent.mkdir(parents=True)
+                authored.write_text('authored')
+                skill_link = shared / 'firstmate-calm'
+                skill_link.symlink_to('../../.claude/mods/firstmate-calm')
+                before = snapshot(self.project)
+
+                preview = self.preview()
+                self.assertEqual(snapshot(self.project), before)
+                skill_paths = [change['path'] for change in preview['changes'] if '/skills/' in change['path']]
+                self.assertIn(f'{peer}/skills/speckit-plan/SKILL.md', skill_paths)
+                self.assertTrue(all(name.startswith(f'{peer}/skills/') for name in skill_paths))
+                self.assertEqual(len(skill_paths), len(set(skill_paths)))
+                self.assertEqual(self.prepare(preview)['state'], 'verified')
+                self.assertEqual(self.run_cli('speckit', 'verify', '--project', self.project)['state'], 'verified')
+                self.assertEqual(self.prepare()['state'], 'verified')
+                for filename in skill_paths:
+                    canonical = self.project / filename
+                    self.assertTrue(canonical.samefile(alias / canonical.relative_to(shared)))
+                self.assertEqual(self.run_cli('speckit', 'rollback', '--project', self.project)['state'], 'rolled-back')
+                self.assertEqual(snapshot(self.project), before)
+                self.assertEqual(os.readlink(alias), f'../{peer}/skills')
+                self.assertEqual(os.readlink(skill_link), '../../.claude/mods/firstmate-calm')
+
+    def test_skill_alias_must_point_to_existing_real_peer(self):
+        alias = self.project / '.claude/skills'
+        alias.parent.mkdir()
+        peer = self.project / '.agents/skills'
+        peer.parent.mkdir()
+        exterior = self.base / 'outside'
+        exterior.mkdir()
+        for target in (exterior, '../.agents/absent', '../.agents/skills', 'skills'):
+            with self.subTest(target=target):
+                alias.symlink_to(target)
+                self.assertIn('Symlink', self.preview(ok=False))
+                alias.unlink()
+        alias.symlink_to('../.agents/skills')
+        peer.symlink_to('../.claude/skills')
+        self.assertIn('Symlink', self.preview(ok=False))
+        self.assertEqual(list(exterior.iterdir()), [])
+        self.assertFalse((self.project / '.specify').exists())
+
+    def test_shared_skill_collisions_and_changed_layout(self):
+        shared = self.project / '.agents/skills'
+        shared.mkdir(parents=True)
+        alias = self.project / '.claude/skills'
+        alias.parent.mkdir()
+        alias.symlink_to('../.agents/skills')
+        managed = shared / 'speckit-plan'
+        managed.mkdir()
+        document = managed / 'SKILL.md'
+        document.write_text('authored skill')
+        self.assertIn('Unmanaged', self.preview(ok=False))
+        self.assertEqual(document.read_text(), 'authored skill')
+        document.unlink()
+        managed.rmdir()
+        managed.symlink_to(self.base)
+        self.assertIn('Symlink', self.preview(ok=False))
+        managed.unlink()
+        self.assertFalse((self.project / '.specify').exists())
+
+        preview = self.preview()
+        alias.unlink()
+        alias.mkdir()
+        self.assertIn('Preview changed', self.prepare(preview, ok=False))
+        alias.rmdir()
+        alias.symlink_to('../.agents/skills')
+        self.prepare()
+        self.assertTrue(document.is_file())
+        alias.unlink()
+        alias.mkdir()
+        self.assertIn('layout changed', self.run_cli('speckit', 'verify', '--project', self.project, ok=False))
+        self.assertIn('layout changed', self.run_cli('speckit', 'rollback', '--project', self.project, ok=False))
+        self.assertTrue(document.is_file())
+        alias.rmdir()
+        alias.symlink_to('../.agents/skills')
+        self.assertEqual(self.run_cli('speckit', 'rollback', '--project', self.project)['state'], 'rolled-back')
+        self.assertFalse(document.exists())
+
+    def test_legacy_preparation_accepts_unrelated_versioned_skill(self):
+        self.prepare()
+        codex = self.project / '.agents/skills'
+        claude = self.project / '.claude/skills'
+        filename = 'speckit-plan/SKILL.md'
+        self.assertFalse((codex / filename).samefile(claude / filename))
+        authored = self.project / '.claude/mods/firstmate-calm/SKILL.md'
+        authored.parent.mkdir(parents=True)
+        authored.write_text('authored')
+        link = codex / 'firstmate-calm'
+        link.symlink_to('../../.claude/mods/firstmate-calm')
+        self.assertEqual(self.run_cli('speckit', 'verify', '--project', self.project)['state'], 'verified')
+        self.assertTrue(all(change['action'] == 'keep' for change in self.preview()['changes']))
+        self.run_cli('speckit', 'rollback', '--project', self.project)
+        self.assertFalse((codex / filename).exists())
+        self.assertFalse((claude / filename).exists())
+        self.assertEqual(os.readlink(link), '../../.claude/mods/firstmate-calm')
+        self.assertEqual(authored.read_text(), 'authored')
+
+    def test_preparation_preserves_file_created_after_journal(self):
+        sys.path.insert(0, str(ROOT / 'planning/lib'))
+        self.addCleanup(sys.path.pop, 0)
+        import materialize
+
+        root = self.project.resolve()
+        shared = root / '.agents/skills'
+        shared.mkdir(parents=True)
+        alias = root / '.claude/skills'
+        alias.parent.mkdir()
+        alias.symlink_to('../.agents/skills')
+        path = '.agents/skills/speckit-plan/SKILL.md'
+        added = root / path
+        preview, assets = materialize.preview(root, None)
+        atomic = materialize.atomic
+
+        def write_and_add_file(state, value):
+            atomic(state, value)
+            if state.name == 'journal.json':
+                added.parent.mkdir()
+                added.write_bytes(assets[path][0])
+                added.chmod(assets[path][1])
+
+        with patch.dict(os.environ, self.env), patch.object(materialize, 'atomic', write_and_add_file):
+            with self.assertRaises(FileExistsError):
+                materialize.prepare(root, 'fixture', preview['preview_digest'], 'local-only', None)
+        self.assertEqual(added.read_bytes(), assets[path][0])
+        self.assertEqual(snapshot(root), {path: assets[path]})
+        self.assertEqual(os.readlink(alias), '../.agents/skills')
 
     def test_project_policy_is_a_restriction(self):
         agents = self.project / 'AGENTS.md'
