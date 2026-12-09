@@ -239,7 +239,16 @@ else
       relay_path=$0
       case "$relay_path" in /*) ;; *) relay_path=$PWD/$relay_path ;; esac
       printf -v continuation '%q --watch %q %q %q' "$relay_path" "$home" "$new" "$started"
-      prompt="$prompt After you own the lock, handle and acknowledge your native pending wakes. Then verify this same relay from your pane: \`$continuation\`. It does not open a new successor."
+      case "$start_command" in
+        *close-after-ack*)
+          # The start command's detached closer already runs this watch after
+          # the drain and consumes the start file. Asked to repeat it, every PC
+          # successor found the file gone and spent its first turn proving the
+          # transfer by hand and writing a receipt.
+          prompt="$prompt After you own the lock, handle and acknowledge your native pending wakes. The relay then verifies itself and closes the outgoing pane; its outcome is in $home/state/.relay-close.log. Run \`$continuation\` only if that log gives it as the command to finish. It does not open a new successor." ;;
+        *)
+          prompt="$prompt After you own the lock, handle and acknowledge your native pending wakes. Then verify this same relay from your pane: \`$continuation\`. It does not open a new successor." ;;
+      esac
     fi
     cmd+=("$prompt")
     # Expose the continuation only after deciding whether a failed dispatch

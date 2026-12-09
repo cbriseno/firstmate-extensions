@@ -362,6 +362,7 @@ while [ -e "$RELAY_HOME/state/owner-live" ]; do
 done
 """)
     (home / 'bin/fm-session-start.sh').write_text('#!/usr/bin/env bash\necho started-session >> "$RELAY_HOME/state/session-starts"\n')
+    for name in ('fm-lock-transfer.sh', 'fm-lock-transfer-ack-lib.sh'): (home / 'bin' / name).touch()
     for name in ('fm-lock.sh', 'fm-session-start.sh'): (home / 'bin' / name).chmod(0o755)
     run_file = home / 'run-command'
     env.update(FAKE_PID='99999999', HERDR_RUN_FILE=str(run_file), FAKE_AGENT='claude', RELAY_CLOSE_WAIT_SECONDS='1',
@@ -371,10 +372,13 @@ done
     assert result.returncode == 1, result.stderr
     pane_command = shlex.split(run_file.read_text())
     prompt = pane_command[-1]
-    start_command = re.search(r'`(.*)`', prompt, re.S).group(1)
+    start_command = re.search(r'`([^`]+)`', prompt).group(1)
     assert 'fm-lock.sh wait-release' in start_command and 'kill -0' not in start_command, start_command
     assert f'command={start_command}' in next((home / 'state').glob('relay-launch.*')).read_text().splitlines()
     assert 'state/.lock' in prompt and 'closes your pane' in prompt, 'the successor is told what to do with a live owner'
+    # The detached closer verifies the relay; a successor asked to repeat its
+    # watch found the start file consumed and proved the transfer by hand.
+    assert '.relay-close.log' in prompt and 'only if that log' in prompt and 'Then verify this same relay' not in prompt, prompt
     state = home / 'state'
     wait_calls, starts, owner = state / 'wait-calls', state / 'session-starts', state / 'owner-live'
     for scenario in ('owner exits', 'owner stays live'):
