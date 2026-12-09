@@ -234,6 +234,10 @@ with tempfile.TemporaryDirectory(prefix="supervisor-rearm-") as tmp, ExitStack()
             watchers[name].stdin.close()
             watchers[name].wait(timeout=5)
             native = Path(os.environ["FIRSTMATE_ROOT"]) / "bin"
+            # Firstmate retired its overseer role; only an older checkout still arms a native watch.
+            if not (native / "fm-overseer-arm.py").is_file():
+                print("SKIP: this Firstmate checkout has no native overseer watch to hand off")
+                continue
             bin_dir = house / "bin"
             bin_dir.mkdir()
             for file in ("fm-overseer-arm.py", "fm-wake-lib.sh", "fm-path-lib.sh"):
