@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class DistributionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='extension-distribution-')
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.clone = self.root / 'arbitrary clone with spaces'
         shutil.copytree(ROOT, self.clone, ignore=shutil.ignore_patterns('.git', '__pycache__'))
         self.home = self.root / 'user'
@@ -32,8 +32,12 @@ class DistributionTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_cli(self, *args, source=None, code=0):
-        result = subprocess.run([sys.executable, str((source or self.clone) / 'bin/fm-extension'), *args],
+    def run_cli(self, *args, source=None, code=0, platform=None):
+        command = [sys.executable]
+        if platform:
+            command += ['-c', 'import runpy, sys; sys.platform = sys.argv.pop(1); '
+                        'sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")', platform]
+        result = subprocess.run(command + [str((source or self.clone) / 'bin/fm-extension'), *args],
                                 env=self.env, capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result
@@ -64,9 +68,98 @@ class DistributionTest(unittest.TestCase):
     def test_modified_runtime_refuses_removal(self):
         self.run_cli('install')
         (self.installed / 'NOTICE').write_text('Modified by user\n')
+        result = self.run_cli('doctor', code=2)
+        self.assertIn('Installed runtime changed', result.stderr)
         result = self.run_cli('uninstall', code=2)
         self.assertIn('changed', result.stderr)
         self.assertTrue(self.installed.exists())
+
+    def test_doctor_reports_drift_from_checkout_for_legacy_record(self):
+        self.env.pop('XDG_DATA_HOME')
+        self.run_cli('install')
+        record = self.installed / 'installation.json'
+        legacy = json.loads(record.read_text())
+        legacy.pop('source_root', None)
+        record.write_text(json.dumps(legacy))
+        relay_check = self.clone / 'context-relay-lite/relay-check'
+        relay_check.write_text('Updated checker in the checkout\n')
+
+        result = json.loads(self.run_cli('doctor').stdout)
+        self.assertTrue(result['installed'])
+        self.assertTrue(result['ok'])
+        self.assertIn('Installed runtime differs from the source checkout', result['warnings'])
+        comparison = result['runtime_comparison']
+        self.assertEqual(comparison['status'], 'drifted')
+        self.assertEqual(comparison['code'], 'installed_runtime_drift')
+        self.assertEqual(comparison['source'], str(self.clone.resolve()))
+        self.assertEqual(list(comparison['changes']), ['context-relay-lite/relay-check'])
+        self.assertNotEqual(comparison['changes']['context-relay-lite/relay-check']['installed'],
+                            comparison['changes']['context-relay-lite/relay-check']['source'])
+        installed = json.loads(self.run_cli('doctor', source=self.installed).stdout)
+        self.assertTrue(installed['installed'])
+        self.assertEqual(installed['runtime_comparison'], {'status': 'source_unavailable'})
+        other_runtime = self.root / 'other installed runtime'
+        shutil.copytree(self.installed, other_runtime)
+        other = json.loads(self.run_cli('doctor', source=other_runtime).stdout)
+        self.assertEqual(other['runtime_comparison'], {'status': 'source_unavailable'})
+        self.assertEqual(record.read_text(), json.dumps(legacy))
+
+    def test_installed_doctor_tracks_source_and_distribution_inventory(self):
+        before_install = json.loads(self.run_cli('doctor').stdout)
+        self.assertFalse(before_install['installed'])
+        self.assertEqual(before_install['runtime_comparison'], {'status': 'not_installed'})
+        self.run_cli('install')
+
+        def compare():
+            result = json.loads(self.run_cli('doctor', source=self.installed).stdout)
+            self.assertTrue(result['installed'])
+            return result['runtime_comparison']
+
+        self.assertEqual(compare()['status'], 'current')
+        (self.clone / 'README.md').write_text('Not part of the distribution\n')
+        (self.clone / 'planning/tests/undistributed.py').touch()
+        cache = self.clone / 'planning/__pycache__'
+        cache.mkdir()
+        (cache / 'undistributed.pyc').touch()
+        self.assertEqual(compare()['status'], 'current')
+        self.run_cli('install')
+
+        (self.clone / 'NOTICE').unlink()
+        added = self.clone / 'planning/added-file'
+        added.write_text('New distributed file\n')
+        comparison = compare()
+        self.assertEqual(comparison['status'], 'drifted')
+        self.assertEqual(list(comparison['changes']), ['NOTICE', 'planning/added-file'])
+        self.assertIsNone(comparison['changes']['NOTICE']['source'])
+        self.assertIsNone(comparison['changes']['planning/added-file']['installed'])
+        self.assertEqual(compare()['fingerprint'], comparison['fingerprint'])
+        added.write_text('New contents on the same path\n')
+        self.assertNotEqual(compare()['fingerprint'], comparison['fingerprint'])
+        self.run_cli('install', code=2)
+
+        renamed = self.root / 'renamed checkout'
+        self.clone.rename(renamed)
+        self.assertEqual(compare(), {'status': 'source_unavailable'})
+        self.clone.mkdir()
+        self.assertEqual(compare(), {'status': 'source_unavailable'})
+        result = json.loads(self.run_cli('doctor', source=renamed).stdout)
+        self.assertEqual(result['runtime_comparison'], {'status': 'source_unavailable'})
+
+    def test_macos_doctor_reports_comparison_alongside_platform_warnings(self):
+        data = self.root / 'custom data path'
+        self.env['XDG_DATA_HOME'] = str(data)
+        self.installed = data / 'firstmate-extensions/runtime'
+        self.run_cli('install')
+        for status in ('current', 'drifted', 'source_unavailable'):
+            with self.subTest(status=status):
+                result = json.loads(self.run_cli('doctor', source=self.installed, platform='darwin').stdout)
+                self.assertTrue(result['installed'])
+                self.assertEqual(result['runtime_comparison']['status'], status)
+                self.assertIn('macOS acceptance has not been recorded', result['warnings'])
+                if status == 'current':
+                    (self.clone / 'NOTICE').write_text('Changed checkout content\n')
+                elif status == 'drifted':
+                    self.clone.rename(self.root / 'moved checkout')
 
     def test_missing_firstmate_refuses_before_writes(self):
         invalid = self.root / 'missing home'

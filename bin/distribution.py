@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / 'planning/lib'))
 from common import PlanningError
 VERSION = '0.1.0'
 PARTS = ('bin', 'clean-room', 'planning', 'context-relay-lite', 'vendor', 'compatibility.json', 'LICENSE', 'NOTICE')
+DISTRIBUTION_EXCLUDES = ('__pycache__', 'tests')
 
 
 def runtime():
@@ -26,6 +27,50 @@ def digest(root):
         raise RuntimeError('Runtime contains a symlink; refusing redirected files')
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in root.rglob('*') if p.is_file() and p.name != 'installation.json'}
+
+
+def distribution_digest(root):
+    files = {}
+
+    def visit(path):
+        if path.is_symlink():
+            raise RuntimeError(f'Distribution contains a symlink: {path.relative_to(root)}')
+        if path.is_dir():
+            for child in path.iterdir():
+                if child.name not in DISTRIBUTION_EXCLUDES:
+                    visit(child)
+        elif path.is_file() and path.name != 'installation.json':
+            files[path.relative_to(root).as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    for part in PARTS:
+        visit(root / part)
+    return files
+
+
+def compare_runtime(dest, record, installed_files):
+    unavailable = {'status': 'source_unavailable'}
+    # A legacy record has a comparison source only when called from a checkout.
+    source_root = record.get('source_root', str(ROOT))
+    if not isinstance(source_root, str):
+        return unavailable
+    source = Path(source_root)
+    try:
+        if (not source.is_absolute() or source.resolve() != source
+                or source.is_relative_to(dest.resolve()) or (source / 'installation.json').exists()
+                or not (source / 'bin/fm-extension').is_file()):
+            return unavailable
+        source_files = distribution_digest(source)
+    except (OSError, RuntimeError, ValueError):
+        return unavailable
+
+    changes = {name: {'installed': installed_files.get(name), 'source': source_files.get(name)}
+               for name in sorted(installed_files.keys() | source_files.keys())
+               if installed_files.get(name) != source_files.get(name)}
+    if not changes:
+        return {'status': 'current', 'source': str(source)}
+    return {'status': 'drifted', 'code': 'installed_runtime_drift', 'source': str(source),
+            'changes': changes,
+            'fingerprint': hashlib.sha256(json.dumps(changes, sort_keys=True).encode()).hexdigest()}
 
 
 def run(*args, accepted=(0,)):
@@ -90,12 +135,18 @@ def doctor(args):
     }
     if not shutil.which('bash'):
         problems.append('Bash unavailable: relay and planning project verification require Bash')
-    state = runtime() / 'installation.json'
+    dest = runtime()
+    state = dest / 'installation.json'
     installed = state.is_file()
+    comparison = {'status': 'not_installed'}
     if installed:
         record = json.loads(state.read_text())
-        if record['files'] != digest(runtime()):
+        installed_files = digest(dest)
+        if record['files'] != installed_files:
             raise RuntimeError('Installed runtime changed; inspect the installation before reinstalling or removing it')
+        comparison = compare_runtime(dest, record, installed_files)
+        if comparison['status'] == 'drifted':
+            warnings.append('Installed runtime differs from the source checkout')
     for name in ('bash', 'git', 'ps', 'herdr'):
         tools[name]['version'] = tool_version(name)
         tools[name]['category'] = 'required' if name == 'bash' else 'optional by feature'
@@ -111,6 +162,7 @@ def doctor(args):
         'code': 'unsupported_platform', 'message': 'Relay supports Linux and macOS'}
     print(json.dumps({'ok': not args.require_relay or relay_available, 'version': VERSION,
                       'vendor_verified': True, 'installed': installed,
+                      'runtime_comparison': comparison,
                       'planning': 'available', 'relay': 'prerequisites present' if relay_available else 'unavailable',
                       'relay_diagnostic': relay_diagnostic,
                       'diagnostics': problems, 'platform': platform, 'warnings': warnings, 'tools': tools, 'automatic_default': 'disabled',
@@ -131,14 +183,18 @@ def installation(args):
     if dest.is_symlink() or dest.resolve() != dest:
         raise RuntimeError('Runtime destination contains a symlink; choose a plain XDG_DATA_HOME')
     if dest.exists():
-        record = dest / 'installation.json'
-        if not record.is_file() or json.loads(record.read_text())['files'] != digest(dest):
+        state = dest / 'installation.json'
+        if not state.is_file():
             raise RuntimeError('Existing runtime is unmanaged or changed; inspect it before installing')
-        if json.loads(record.read_text()).get('harness') != args.harness:
+        record = json.loads(state.read_text())
+        installed_files = digest(dest)
+        if record['files'] != installed_files:
+            raise RuntimeError('Existing runtime is unmanaged or changed; inspect it before installing')
+        if record.get('harness') != args.harness:
             raise RuntimeError('A different harness is installed; uninstall before switching')
-        if json.loads(record.read_text()).get('home') != (str(args.home) if args.home else None):
+        if record.get('home') != (str(args.home) if args.home else None):
             raise RuntimeError('Existing installation belongs to a different home; uninstall it before switching')
-        if digest(dest) != {k: v for k, v in digest(ROOT).items() if k.split('/')[0] in PARTS and 'tests' not in Path(k).parts and '__pycache__' not in Path(k).parts}:
+        if installed_files != distribution_digest(ROOT):
             raise RuntimeError('A different release is installed; uninstall it before upgrading')
     else:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -148,11 +204,12 @@ def installation(args):
             for part in PARTS:
                 source = ROOT / part
                 if source.is_dir():
-                    shutil.copytree(source, staged / part, ignore=shutil.ignore_patterns('__pycache__', 'tests'))
+                    shutil.copytree(source, staged / part, ignore=shutil.ignore_patterns(*DISTRIBUTION_EXCLUDES))
                 else:
                     shutil.copyfile(source, staged / part)
-            (staged / 'installation.json').write_text(json.dumps({'version': VERSION, 'home': str(args.home) if args.home else None,
-                                                                 'harness': args.harness, 'files': digest(staged)}, indent=2)+'\n')
+            record = {'version': VERSION, 'home': str(args.home) if args.home else None,
+                      'harness': args.harness, 'source_root': str(ROOT), 'files': digest(staged)}
+            (staged / 'installation.json').write_text(json.dumps(record, indent=2)+'\n')
             staged.rename(dest)
     # Always invoke the installed copy; hooks and skills survive a renamed or removed source clone.
     run(sys.executable, dest / 'planning/bin/install-skills', 'install')

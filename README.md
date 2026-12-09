@@ -14,6 +14,10 @@ bin/fm-extension planning status --home "$FIRSTMATE_HOME"
 
 The runtime is installed under `$XDG_DATA_HOME/firstmate-extensions/runtime` (or the default local user data directory). Planning skills are installed for both harnesses. Use `bin/fm-extension uninstall` to remove the managed runtime and restore previous skills. See [Planning](planning/README.md) and its [settings contract](planning/settings-contract.md).
 
+The doctor verifies the installed files against the installation record before comparing them with the distribution files in the source checkout. New installs record the source path. For an older installation, run the updated doctor from the checkout used to install it. The installed doctor can compare files when its installation record identifies an available source.
+
+The doctor reports the comparison as `runtime_comparison.status` in JSON. The values are `not_installed`, `source_unavailable`, `current`, and `drifted`. A `drifted` result keeps `installed: true` and includes the code `installed_runtime_drift`, the source path, and a map of changed paths to their installed and source SHA-256 hashes. A missing file has a null hash. The result also includes a fingerprint that stays the same for the same paths and hash pairs. Drift adds a warning and preserves the exit status for the existing prerequisite and integrity checks.
+
 ## Minimal relay
 
 The relay replaces a Firstmate primary (Claude or Codex) with a fresh session of the same harness, model and effort, in four steps the primary performs itself:
