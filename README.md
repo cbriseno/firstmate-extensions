@@ -12,7 +12,7 @@ bin/fm-extension doctor --home "$FIRSTMATE_HOME"
 bin/fm-extension planning status --home "$FIRSTMATE_HOME"
 ```
 
-The runtime is installed under `$XDG_DATA_HOME/firstmate-extensions/runtime` (or the default local user data directory). Planning skills are installed for both harnesses. Use `bin/fm-extension uninstall` to remove the managed runtime and restore previous skills. See [Planning](planning/README.md) and its [settings contract](planning/settings-contract.md).
+The runtime is installed under `$XDG_DATA_HOME/firstmate-extensions/runtime` (or the default local user data directory). Run `install` again from an updated checkout, with the same `--home` and `--harness`, to upgrade the runtime in place: it keeps the configured planning language unless `--language` is given, and refuses when an installed file matches neither the recorded release nor the checkout. Planning skills are installed for both harnesses. Use `bin/fm-extension uninstall` to remove the managed runtime and restore previous skills. See [Planning](planning/README.md) and its [settings contract](planning/settings-contract.md).
 
 The doctor verifies the installed files against the installation record before comparing them with the distribution files in the source checkout. New installs record the source path. For an older installation, run the updated doctor from the checkout used to install it. The installed doctor can compare files when its installation record identifies an available source.
 

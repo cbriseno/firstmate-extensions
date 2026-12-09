@@ -65,6 +65,29 @@ class DistributionTest(unittest.TestCase):
         self.run_cli('install')
         self.run_cli('uninstall')
 
+    def test_install_upgrades_a_known_runtime_in_place(self):
+        self.run_cli('install', '--language', 'es')
+        notice = self.clone / 'NOTICE'
+        notice.write_text(notice.read_text() + 'Newer release\n')
+        # A file copied by hand from the newer source is still a known version.
+        relay = 'context-relay-lite/supervisor.md'
+        (self.clone / relay).write_text((self.clone / relay).read_text() + 'Newer relay\n')
+        shutil.copyfile(self.clone / relay, self.installed / relay)
+        result = self.run_cli('install')
+        self.assertIn('Upgraded the installed runtime', result.stdout)
+        self.assertEqual((self.installed / 'NOTICE').read_text(), notice.read_text())
+        record = json.loads((self.installed / 'installation.json').read_text())
+        self.assertEqual(record['source_root'], str(self.clone))
+        self.run_cli('doctor')
+        status = self.run_cli('planning', 'status', source=self.installed)
+        self.assertEqual(json.loads(status.stdout)['language'], 'es', 'an upgrade reset the planning language')
+        self.assertNotIn('Upgraded', self.run_cli('install').stdout)
+        (self.installed / 'NOTICE').write_text('Local edit\n')
+        notice.write_text(notice.read_text() + 'Another release\n')
+        result = self.run_cli('install', code=2)
+        self.assertIn('unmanaged or changed', result.stderr)
+        self.assertEqual((self.installed / 'NOTICE').read_text(), 'Local edit\n')
+
     def test_modified_runtime_refuses_removal(self):
         self.run_cli('install')
         (self.installed / 'NOTICE').write_text('Modified by user\n')

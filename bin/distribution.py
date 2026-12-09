@@ -171,6 +171,35 @@ def doctor(args):
     return 2 if args.require_relay and not relay_available else 0
 
 
+def stage_runtime(dest, args):
+    """Copy this checkout's distribution beside dest and swap it in."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.install-', dir=dest.parent) as temporary:
+        staged = Path(temporary) / 'runtime'
+        staged.mkdir()
+        for part in PARTS:
+            source = ROOT / part
+            if source.is_dir():
+                shutil.copytree(source, staged / part, ignore=shutil.ignore_patterns(*DISTRIBUTION_EXCLUDES))
+            else:
+                shutil.copyfile(source, staged / part)
+        record = {'version': VERSION, 'home': str(args.home) if args.home else None,
+                  'harness': args.harness, 'source_root': str(ROOT), 'files': digest(staged)}
+        (staged / 'installation.json').write_text(json.dumps(record, indent=2)+'\n')
+        if not dest.exists():
+            staged.rename(dest)
+            return
+        # Running relays keep the files they opened; new calls read the
+        # upgraded runtime. The previous copy goes with the temporary directory.
+        previous = Path(temporary) / 'previous'
+        dest.rename(previous)
+        try:
+            staged.rename(dest)
+        except OSError:
+            previous.rename(dest)
+            raise
+
+
 def installation(args):
     dest = runtime()
     if args.home:
@@ -188,35 +217,29 @@ def installation(args):
             raise RuntimeError('Existing runtime is unmanaged or changed; inspect it before installing')
         record = json.loads(state.read_text())
         installed_files = digest(dest)
-        if record['files'] != installed_files:
+        source_files = distribution_digest(ROOT)
+        # Upgrade in place only when every installed file is either the
+        # recorded release or this checkout's version: nothing else is lost.
+        if any(installed not in (record['files'].get(name), source_files.get(name))
+               for name, installed in installed_files.items()):
             raise RuntimeError('Existing runtime is unmanaged or changed; inspect it before installing')
         if record.get('harness') != args.harness:
             raise RuntimeError('A different harness is installed; uninstall before switching')
         if record.get('home') != (str(args.home) if args.home else None):
             raise RuntimeError('Existing installation belongs to a different home; uninstall it before switching')
-        if installed_files != distribution_digest(ROOT):
-            raise RuntimeError('A different release is installed; uninstall it before upgrading')
+        if (installed_files != source_files or record['files'] != installed_files
+                or record.get('source_root') != str(ROOT)):
+            stage_runtime(dest, args)
+            print('Upgraded the installed runtime from this checkout.')
     else:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='.install-', dir=dest.parent) as temporary:
-            staged = Path(temporary) / 'runtime'
-            staged.mkdir()
-            for part in PARTS:
-                source = ROOT / part
-                if source.is_dir():
-                    shutil.copytree(source, staged / part, ignore=shutil.ignore_patterns(*DISTRIBUTION_EXCLUDES))
-                else:
-                    shutil.copyfile(source, staged / part)
-            record = {'version': VERSION, 'home': str(args.home) if args.home else None,
-                      'harness': args.harness, 'source_root': str(ROOT), 'files': digest(staged)}
-            (staged / 'installation.json').write_text(json.dumps(record, indent=2)+'\n')
-            staged.rename(dest)
+        stage_runtime(dest, args)
     # Always invoke the installed copy; hooks and skills survive a renamed or removed source clone.
     run(sys.executable, dest / 'planning/bin/install-skills', 'install')
     from common import installation as planning_state
     from config import load, save
     preferences = load(planning_state())
-    preferences['language'] = args.language
+    if getattr(args, 'language_given', True) or 'language' not in preferences:
+        preferences['language'] = args.language
     save(planning_state(), preferences)
     print('Installed planning and relay-lite. Register relay-check as a Stop hook to enable automatic relays.')
     return doctor(args)
@@ -248,8 +271,11 @@ def entry():
     parser.add_argument('--home', type=lambda p: Path(p).expanduser().resolve(), default=os.environ.get('FM_HOME'))
     parser.add_argument('--harness', choices=('codex', 'claude'), default='codex')
     parser.add_argument('--require-relay', action='store_true')
-    parser.add_argument('--language', choices=('en', 'es'), default=os.environ.get('FM_EXTENSION_LANGUAGE', 'en'))
+    parser.add_argument('--language', choices=('en', 'es'))
     args = parser.parse_args()
+    # An upgrade keeps the configured planning language unless one is given.
+    args.language_given = args.language is not None or 'FM_EXTENSION_LANGUAGE' in os.environ
+    args.language = args.language or os.environ.get('FM_EXTENSION_LANGUAGE', 'en')
     try:
         return {'install': installation, 'uninstall': uninstallation, 'doctor': doctor}[args.action](args)
     except (OSError, ValueError, RuntimeError, PlanningError, subprocess.TimeoutExpired) as exc:
