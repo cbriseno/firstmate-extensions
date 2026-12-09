@@ -60,7 +60,13 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
                               input=json.dumps(payload), env=auto_env, capture_output=True, text=True, timeout=30)
     result = auto(os.getpid(), 0)
     assert result.returncode == 0, result
-    assert calls.read_text() == f'{home} codex gpt-test -|180\n', calls.read_text()
+    assert calls.read_text() == f'--launch {home} codex gpt-test -|180\n', calls.read_text()
+    # The real launcher must accept the form relay-check sends: on 9 Dec a
+    # launcher that required --launch rejected every automatic relay.
+    contract_env = {k: v for k, v in env.items() if k != 'HERDR_PANE_ID'}
+    contract = subprocess.run(['bash', str(here / 'relay'), *calls.read_text().split('|')[0].split()],
+                              env=contract_env, capture_output=True, text=True, timeout=10)
+    assert 'relay must run inside a Herdr pane' in contract.stderr, contract
     result = auto(os.getpid(), 1)
     assert result.returncode == 2 and 'exited 1' in result.stderr and 'relay output 1' in result.stderr, result
     assert (home / f'state/relay-auto.{os.getpid()}.log').is_file(), 'an unfinished attempt left no record'
@@ -308,14 +314,15 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     denied = subprocess.run(relay + [str(home), 'codex', '-', '-'],
                             env=resume_env, capture_output=True, text=True, timeout=10)
     assert denied.returncode == 2 and 'separate authority' in denied.stderr, denied
-    assert not log.exists() and not (home / 'state').exists()
+    # An earlier case in this file already created state/; a denied launch adds no attempt.
+    assert not log.exists() and not list((home / 'state').glob('relay-start.*'))
 
     args = command + ['codex', '-', '-']
     failed = subprocess.run(args, env={**resume_env, 'FAKE_REJECT_RUN': '1'},
                             capture_output=True, text=True, timeout=10)
     assert failed.returncode == 1, failed
     assert 'pane close new-pane --session test-relay' in log.read_text()
-    assert not list((home / 'state').glob('relay-*'))
+    assert not [p for p in (home / 'state').glob('relay-*') if p.name.startswith(('relay-start.', 'relay-launch'))]
     failed = subprocess.run(args, env={**resume_env, 'FAKE_REJECT_RUN': '1', 'FAKE_REJECT_CLOSE': '1'},
                             capture_output=True, text=True, timeout=10)
     assert failed.returncode == 1 and 'retaining this attempt' in failed.stderr, failed

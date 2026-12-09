@@ -324,7 +324,7 @@ def auto_relay(home, result, budget):
     effort = 'configured' if os.path.isfile(os.path.join(home, 'config/primary-effort')) else '-'
     env = dict(os.environ, RELAY_START_SECONDS=str(max(60, min(600, budget - 120))))
     try:
-        run = subprocess.run([relay, home, result['harness'], result['model'], effort], cwd=home, env=env,
+        run = subprocess.run([relay, '--launch', home, result['harness'], result['model'], effort], cwd=home, env=env,
                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=budget)
         code, output = run.returncode, (run.stdout or '') + (run.stderr or '')
     except subprocess.TimeoutExpired as expired:
