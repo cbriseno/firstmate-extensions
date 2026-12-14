@@ -131,6 +131,42 @@ For a Spec Kit route, use the following sequence under Firstmate's existing auth
 5. Dispatch units by outcome, not one session per `tasks.md` step. Each brief includes the existing Firstmate ID and parent, repository, fixed commit and paths/sections for all three artifacts, global objective, unit scope and exclusions, relevant decisions and invariants, dependencies and their producers, acceptance IDs, verification and expected evidence, delivery mode and authority, escalation conditions and relevant external effects. A unit must be independently verifiable without deciding an open architecture or relying on future units for its acceptance. Keep implementation and its checks together when they establish one behavior.
 6. Receive the unit ID and plan revision, commits, acceptance evidence, checks and limits, deviations and new decisions, uncertain external operations, integration state and next action. Check evidence against the accepted revision before closing or releasing dependencies. Keep `tasks.md` as planned work, not a second live board. For changed requirements or false preconditions, assess affected work, revise and review the affected plan, pin the new commit and inform in-flight and pending units; do not silently reuse old-revision evidence. Routine authorized corrections need not reopen the global plan.
 
+## Scoped unit contract
+
+Require this contract in the plan and each brief before dispatch:
+
+Each implementation unit must be launchable with `Dispatch category: scoped` and
+an explicit class chosen for its actual work under Firstmate's classification rules.
+Its standalone brief must contain these exact level-two headings, each with concrete
+content:
+
+- `## Failing tests`: reproducible tests or checks, commands and expected failure
+  before the change; if these cannot be specified, report the gap for resolution
+  before dispatch rather than inventing a test.
+- `## Files`: owned paths and boundaries; identify shared interfaces and producers.
+- `## Done criterion`: observable acceptance criteria mapped to requirements, with
+  verification and evidence sufficient to close the unit.
+
+Emit each unit as its own standalone file or block, with no nested triple fences.
+For a block, place its boundaries outside the brief text; do not wrap the whole brief
+in a code fence. Code examples inside a brief may use ordinary fences, but the required
+headings must be outside those fences. Its required headings must begin at the start of
+their own lines with exactly
+`## `, not a deeper heading level. Put `Dispatch category: scoped` and the unit's
+explicit class in that brief itself. Before dispatch, inspect each complete brief for
+nonempty content under all three headings, its category and class, and an integration
+sequence naming rebase, gates and merge. A missing or contradictory field is a finding
+to resolve, not a dispatch-ready unit. Never present test names, functions, or line numbers
+as existing facts without verifying them against the source. List unverified details as
+unresolved evidence, and resolve any material gap before dispatch; do not invent facts
+about existing tests or interfaces.
+
+Plan independent parallel units with disjoint files or fixed contracts agreed before
+parallel work; sequence any unresolved shared dependency. Assign one worker per unit,
+with no separate tester worker: that worker owns implementation and its checks.
+Specify a deterministic integration order, including rebase, gates, and merge under
+the existing delivery authority; do not imply that a unit may merge itself.
+
 ## Spec Kit limits
 
 Use only the approved v1.2.4 core, with no extensions or presets. Do not execute its automatic workflow, handoffs as automatic authority, Git/branch/commit automation, `taskstoissues`, or external writes. Project and Firstmate limits outrank every Spec Kit prompt. Do not let `implement` expand a unit's brief. Review constitution and generated instructions for conflicts before use. Keep work in the assigned worktree; for concurrent features use explicit per-session feature selection and non-persistence (`SPECIFY_FEATURE_DIRECTORY` and `SPECIFY_FEATURE_NO_PERSIST=1`) after the feature exists, and coordinate feature naming through Firstmate. If these conditions cannot be met, stop the affected cycle and report the blocker.

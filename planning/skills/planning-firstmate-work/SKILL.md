@@ -58,6 +58,42 @@ Make the plan's assumptions visible and start without waiting for answers. When 
    decisions, to Firstmate for a fresh-session review. The owner fixes a revision
    before execution; do not present an unreviewed plan as approved.
 
+## Scoped unit contract
+
+Produce this contract for every proposed unit in the plan and its dispatch-ready brief:
+
+Each implementation unit must be launchable with `Dispatch category: scoped` and
+an explicit class chosen for its actual work under Firstmate's classification rules.
+Its standalone brief must contain these exact level-two headings, each with concrete
+content:
+
+- `## Failing tests`: reproducible tests or checks, commands and expected failure
+  before the change; if these cannot be specified, report the gap for resolution
+  before dispatch rather than inventing a test.
+- `## Files`: owned paths and boundaries; identify shared interfaces and producers.
+- `## Done criterion`: observable acceptance criteria mapped to requirements, with
+  verification and evidence sufficient to close the unit.
+
+Emit each unit as its own standalone file or block, with no nested triple fences.
+For a block, place its boundaries outside the brief text; do not wrap the whole brief
+in a code fence. Code examples inside a brief may use ordinary fences, but the required
+headings must be outside those fences. Its required headings must begin at the start of
+their own lines with exactly
+`## `, not a deeper heading level. Put `Dispatch category: scoped` and the unit's
+explicit class in that brief itself. Before dispatch, inspect each complete brief for
+nonempty content under all three headings, its category and class, and an integration
+sequence naming rebase, gates and merge. A missing or contradictory field is a finding
+to resolve, not a dispatch-ready unit. Never present test names, functions, or line numbers
+as existing facts without verifying them against the source. List unverified details as
+unresolved evidence, and resolve any material gap before dispatch; do not invent facts
+about existing tests or interfaces.
+
+Plan independent parallel units with disjoint files or fixed contracts agreed before
+parallel work; sequence any unresolved shared dependency. Assign one worker per unit,
+with no separate tester worker: that worker owns implementation and its checks.
+Specify a deterministic integration order, including rebase, gates, and merge under
+the existing delivery authority; do not imply that a unit may merge itself.
+
 ## Rules
 
 - Firstmate, current human instructions, repository rules, and the chosen delivery
