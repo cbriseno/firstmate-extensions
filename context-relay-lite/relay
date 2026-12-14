@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # relay --launch FIRSTMATE_HOME HARNESS MODEL EFFORT ('-' keeps the harness default;
-# 'configured' reads config/primary-effort for an automatic primary relay)
+# 'configured' reads config/primary-model or config/primary-effort)
+# relay --recover-auto FIRSTMATE_HOME
+# Retire an expired automatic successor while the original owner holds the
+# session lock. Exit 0 if there is no surviving attempt, or 75 if it must be kept.
 # relay --watch FIRSTMATE_HOME NEW_PANE START_FILE [--release-receipt ABSOLUTE_FILE]
+# Run --launch as a foreground command of the outgoing primary. Native
+# transfer homes must support the read-only transfer --check-owner probe.
 # Use --launch only with authority to open a successor. Authority to watch
 # a recorded marker and pane applies only to that attempt, even if it expires.
 # Run after /stow. The successor's first foreground command writes START_FILE
@@ -18,7 +23,8 @@
 # RELAY_WAIT_SECONDS (default 30). A primary relay exits 0 as soon as the lock
 # passes to the successor, which closes the outgoing pane after acknowledging
 # its pending wakes.
-# Exit 1 retains the successor and prints its screen and exact --watch command.
+# A manual relay exits 1 with its screen and exact --watch command. The Stop
+# hook retires expired automatic attempts before retrying.
 # If the harness requires consent, the operator acts in that pane. Then watch
 # again, keeping the same successor. If native transfer is unavailable or
 # refuses, retain both panes and their work.
@@ -42,8 +48,14 @@ set -eu
 process_start() {
   LC_ALL=C TZ=UTC ps -o lstart= -p "$1" 2>/dev/null
 }
-same_process() {
-  [ -n "$2" ] && [ "$(process_start "$1")" = "$2" ]
+launch_record() {
+  local key
+  key=$(python3 -c 'import base64, sys; print(base64.urlsafe_b64encode("\0".join(sys.argv[1:]).encode()).decode().rstrip("="))' "$pane" "$supervisor" "$1" "$2")
+  printf '%s/state/relay-launch.%s\n' "$home" "$key"
+}
+foreground_pid() {
+  herdr pane process-info --pane "$pane" --session "$session" |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["process_info"]["foreground_processes"][0]["pid"])'
 }
 supports_transfer() {
   [ -f "$1/bin/fm-lock-transfer.sh" ] && [ -f "$1/bin/fm-lock-transfer-ack-lib.sh" ]
@@ -69,6 +81,8 @@ case "$mode" in
   --launch)
     [ "$#" -eq 5 ] || { echo 'relay: expected --launch FIRSTMATE_HOME HARNESS MODEL EFFORT' >&2; exit 2; }
     shift ;;
+  --recover-auto)
+    [ "$#" -eq 2 ] || { echo 'relay: expected --recover-auto FIRSTMATE_HOME' >&2; exit 2; } ;;
   --watch) ;;
   --ready)
     home=${2:?supervisor home} started=${3:?start file} vigilance=${4:?vigilance PID}
@@ -120,34 +134,54 @@ if [ "$mode" = --watch ] || [ "$mode" = --watch-supervisor ]; then
     pane=$(python3 "$relay_helper" primary-outgoing "$started" "$new")
   fi
 else
-  [ "$supervisor" = 0 ] || shift
-  home=${1:?firstmate home} harness=${2:?harness: claude or codex} model=${3:?model} effort=${4:?effort}
-  if [ "$effort" = configured ]; then
-    [ "$supervisor" = 0 ] || { echo "relay: supervisor requires explicit effort" >&2; exit 2; }
-    effort=$(cat "$home/config/primary-effort") || { echo 'relay: cannot read config/primary-effort' >&2; exit 2; }
-    case "$effort" in
-      low|medium|high|xhigh|max|ultra) ;;
-      *) echo 'relay: invalid config/primary-effort' >&2; exit 2 ;;
+  automatic=0
+  [ "$mode" != --launch ] || [ "${RELAY_AUTO_LAUNCH:-0}" != 1 ] || automatic=1
+  if [ "$mode" = --recover-auto ]; then
+    home=${2:?firstmate home}
+  else
+    [ "$supervisor" = 0 ] || shift
+    home=${1:?firstmate home} harness=${2:?harness: claude or codex} model=${3:?model} effort=${4:?effort}
+    if [ "$model" = configured ]; then
+      [ "$supervisor" = 0 ] || { echo 'relay: supervisor requires explicit model' >&2; exit 2; }
+      model=$(cat "$home/config/primary-model") || { echo 'relay: cannot read config/primary-model' >&2; exit 2; }
+      case "$model" in
+        ''|-|*[[:space:]]*) echo 'relay: invalid config/primary-model' >&2; exit 2 ;;
+      esac
+    fi
+    if [ "$effort" = configured ]; then
+      [ "$supervisor" = 0 ] || { echo 'relay: supervisor requires explicit effort' >&2; exit 2; }
+      effort=$(cat "$home/config/primary-effort") || { echo 'relay: cannot read config/primary-effort' >&2; exit 2; }
+      case "$effort" in
+        low|medium|high|xhigh|max|ultra) ;;
+        *) echo 'relay: invalid config/primary-effort' >&2; exit 2 ;;
+      esac
+    fi
+    case $harness in
+      claude) cmd=(claude) m=(--model "$model") e=(--effort "$effort") ;;
+      codex) cmd=(codex --no-daemon) m=(-m "$model") e=(-c "model_reasoning_effort=$effort") ;;
+      *) echo "relay: unsupported harness '$harness' (claude or codex)" >&2; exit 2 ;;
     esac
+    # Use the home's launcher for the managed window, permissions and compaction.
+    if [ "$supervisor" = 0 ] && [ -x "$home/bin/fm-primary-launch.sh" ]; then
+      cmd=("$home/bin/fm-primary-launch.sh" "$harness" "${cmd[@]:1}")
+    fi
   fi
-  case $harness in
-    claude) cmd=(claude) m=(--model "$model") e=(--effort "$effort") ;;
-    codex) cmd=(codex --no-daemon) m=(-m "$model") e=(-c "model_reasoning_effort=$effort") ;;
-    *) echo "relay: unsupported harness '$harness' (claude or codex)" >&2; exit 2 ;;
-  esac
-  if [ "$supervisor" = 0 ]; then
-    old=$(herdr pane process-info --pane "$pane" --session "$session" |
-      python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["process_info"]["foreground_processes"][0]["pid"])')
+  if [ "$automatic" = 1 ] || [ "$mode" = --recover-auto ]; then
+    IFS= read -r old < "$home/state/.lock"
+    case "$old" in ''|*[!0-9]*|0|1) exit 75 ;; esac
+  elif [ "$supervisor" = 0 ]; then
+    old=$(foreground_pid)
   fi
   mkdir -p "$home/state"
   # Serialize launches and identify the outgoing process, including PID reuse.
   identity_pid=${old:-$old_vigilance}
   start=$(process_start "$identity_pid") || start=
   [ -n "$start" ] || start=unknown
-  identity=$(python3 -c 'import base64, sys; print(base64.urlsafe_b64encode("\0".join(sys.argv[1:]).encode()).decode().rstrip("="))' "$pane" "$supervisor" "$identity_pid" "$start")
-  record="$home/state/relay-launch.$identity"
+  [ "$automatic" = 0 ] || [ "$start" != unknown ] || exit 75
+  record=$(launch_record "$identity_pid" "$start")
   launch_lock="$home/state/relay-launch.lock"
   lock_wait=${RELAY_LOCK_WAIT_SECONDS:-10}
+  [ "$mode" != --recover-auto ] || lock_wait=0
   case "$lock_wait" in ''|*[!0-9]*) echo 'relay: invalid lock wait' >&2; exit 2 ;; esac
   waited=0
   until mkdir "$launch_lock" 2>/dev/null; do
@@ -163,17 +197,66 @@ else
   trap 'rm -f -- "$launch_lock/owner"; rmdir -- "$launch_lock"' EXIT
   printf '%s\n%s\n' "$$" "$(process_start "$$")" > "$launch_lock/owner"
   trap 'exit 1' HUP INT TERM
+  if [ "$supervisor" = 0 ] && [ "$automatic" = 0 ] && [ "$mode" != --recover-auto ] &&
+      IFS= read -r owner 2>/dev/null < "$home/state/.lock" && [ "$owner" != "$old" ]; then
+    owner_start=$(process_start "$owner") || owner_start=
+    if [ -n "$owner_start" ]; then
+      owner_record=$(launch_record "$owner" "$owner_start")
+      [ ! -f "$owner_record" ] || record=$owner_record
+    fi
+  fi
+  if { [ "$mode" = --recover-auto ] || [ "$automatic" = 1 ]; } && [ ! -f "$record" ]; then
+    # Automatic launches now use the real anchor. Preserve an existing
+    # foreground-keyed launch when an older or manual launch used that PID.
+    foreground=$(foreground_pid)
+    foreground_start=$(process_start "$foreground") || foreground_start=unknown
+    foreground_record=$(launch_record "$foreground" "${foreground_start:-unknown}")
+    [ ! -f "$foreground_record" ] || record=$foreground_record
+  fi
+  if [ "$mode" = --recover-auto ]; then
+    [ -f "$record" ] || exit 0
+    if [ -f "$home/bin/fm-session-lock-lib.sh" ]; then
+      # Share the claim with Firstmate's lock transfer, acquire and release.
+      (
+        export FM_HOME="$home" FM_STATE_OVERRIDE="$home/state"
+        # shellcheck source=/dev/null
+        . "$home/bin/fm-wake-lib.sh"
+        claim="$STATE/.lock.acquire"
+        fm_lock_acquire_wait_max "$claim" 5 || exit 75
+        trap 'fm_lock_release "$claim"' EXIT
+        python3 "$relay_helper" recover-auto "$record" "$pane"
+      )
+      exit
+    fi
+    python3 "$relay_helper" recover-auto "$record" "$pane"
+    exit
+  fi
   if [ -f "$record" ]; then
     { IFS= read -r new; IFS= read -r started; IFS= read -r saved_start || true; } < "$record"
     [ "$supervisor" = 0 ] || old_start=$saved_start
     [ -f "$started" ] || { echo "relay: successor $new already completed" >&2; exit 1; }
   else
+    # Only a new primary launch needs outgoing authority. An existing
+    # attempt can still be watched by its successor after the lock moves.
+    if [ "$supervisor" = 0 ] && supports_transfer "$home"; then
+      FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" bash "$home/bin/fm-lock.sh" transfer --check-owner || {
+        if [ "$?" -eq 2 ]; then
+          echo 'relay: update Firstmate to support transfer --check-owner before opening a successor' >&2
+        else
+          echo 'relay: run --launch as an ordinary foreground command of the outgoing primary session' >&2
+        fi
+        exit 1
+      }
+    fi
     started=$(mktemp "$home/state/relay-start.XXXXXX")
     launch_env=
-    start_command= ready_command=
+    start_command=''
+    ready_command=''
     if [ "$supervisor" = 0 ]; then
-      start_command=$(python3 "$relay_helper" native-command "$home" "$started" "$old")
-      prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started, then waits for the live owner recorded in the session lock to release it. If the wait expires, the command retires this relay attempt and closes your pane: do nothing else. Never delete state/.lock while its owner is live, and only start the session when the native wait succeeds. Then read the stow result and current state, and keep every pending item."
+      start_command=$(RELAY_AUTO_LAUNCH="$automatic" python3 "$relay_helper" native-command "$home" "$started" "$old")
+      on_timeout='the command retires this relay attempt and closes your pane'
+      [ "$automatic" = 0 ] || on_timeout='the outgoing owner retires this relay attempt and closes your pane'
+      prompt="Take the firstmate role. Your FIRST action must run this exact foreground command, in the host context outside any tool sandbox (the lock follows real process ancestry), with a 15 minute tool timeout: \`$start_command\`. It marks that you started, then waits for the live owner recorded in the session lock to release it. If the wait expires, $on_timeout: do nothing else. Never delete state/.lock while its owner is live, and only start the session when the native wait succeeds. Then read the stow result and current state, and keep every pending item."
     else
       fm_home=
       language=${FM_LANGUAGE:-}
@@ -235,6 +318,14 @@ else
       rm -f -- "$started"
       exit 1
     fi
+    auto_shell=
+    if [ "$automatic" = 1 ]; then
+      if ! auto_shell=$(python3 "$relay_helper" pane-identity "$session" "$new"); then
+        herdr pane close "$new" --session "$session" >/dev/null
+        rm -f -- "$started"
+        exit 1
+      fi
+    fi
     if [ "$supervisor" = 0 ] && supports_transfer "$home"; then
       relay_path=$0
       case "$relay_path" in /*) ;; *) relay_path=$PWD/$relay_path ;; esac
@@ -251,28 +342,37 @@ else
       esac
     fi
     cmd+=("$prompt")
-    # Expose the continuation only after deciding whether a failed dispatch
-    # can be cleaned up. An observer needs this record to transfer the lock.
-    dispatch_failed=0
-    if ! herdr pane run "$new" "${launch_env}cd $(printf %q "$home") && $(printf '%q ' "${cmd[@]}")" --session "$session"; then
-      if [ ! -s "$started" ] && herdr pane close "$new" --session "$session" >/dev/null; then
-        rm -f -- "$started"
-        exit 1
-      fi
-      dispatch_failed=1
+    printf -v launch_command '%scd %q && %s' "$launch_env" "$home" "$(printf '%q ' "${cmd[@]}")"
+    if [ "$supervisor" = 0 ]; then
+      # Record an ordinary command exit only while the start marker is empty.
+      # A missing receipt alone does not tell us whether dispatch ever ran.
+      exit_proof="$home/state/relay-exit.${started##*.}"
+      printf -v launch_command "%s; [ ! -f %q ] || [ -s %q ] || printf '' > %q" \
+        "$launch_command" "$started" "$started" "$exit_proof"
     fi
+    # Publish the identity before dispatch so an interrupted launch can recover it.
     {
       printf '%s\n%s\n%s\ncommand=%s\n' "$new" "$started" "${old_start:-$start}" \
         "${start_command:-$ready_command}"
       if [ "$supervisor" = 0 ]; then
-        printf 'session=%s\n' "$session"
+        printf 'session=%s\nexit-proof\n' "$session"
+        if [ "$automatic" = 1 ]; then
+          printf 'auto-shell=%s\n' "$auto_shell"
+        else
+          printf 'manual-launch\n'
+        fi
         case "${CODEX_THREAD_ID:-}" in
           ''|*$'\n'*|*$'\r'*) ;;
           *) printf 'thread=%s\n' "$CODEX_THREAD_ID" ;;
         esac
       fi
     } > "$record"
-    if [ "$dispatch_failed" = 1 ]; then
+    if ! herdr pane run "$new" "$launch_command" --session "$session"; then
+      if [ "$automatic" = 0 ] && [ ! -s "$started" ] && herdr pane close "$new" --session "$session" >/dev/null; then
+        rm -f -- "$record" "$started"
+        [ "$supervisor" = 1 ] || rm -f -- "$exit_proof"
+        exit 1
+      fi
       echo 'relay: successor dispatch could not be confirmed; retaining this attempt' >&2
       print_watch >&2
       exit 1
@@ -289,7 +389,7 @@ if [ "$supervisor" = 1 ]; then
 elif [ -n "$release_receipt" ]; then
   set -- "$@" "$release_receipt"
 fi
-python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-30}" \
+RELAY_AUTO_LAUNCH="${automatic:-0}" python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-30}" \
   "$@" || result=$?
 [ "$result" = 75 ] || exit "$result"
 printf 'relay: successor in pane %s has not confirmed readiness; this primary stays. Check the native dialog or the handoff, then resume this SAME successor:\n' "$new" >&2

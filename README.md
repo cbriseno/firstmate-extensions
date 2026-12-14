@@ -29,11 +29,25 @@ The relay replaces a Firstmate primary (Claude or Codex) with a fresh session of
 
 With authority to open a successor, run steps 2-4 from inside the primary's Herdr pane using `context-relay-lite/relay --launch "$FIRSTMATE_HOME" <claude|codex> <model|-> <effort|->`. Use `-` to keep the target harness's default. Update callers of the previous positional launch command when upgrading.
 To verify or continue an existing relay, use its original `--watch` command with the recorded marker and pane. If the attempt expired or the destination changed, get separate authority before running `--launch` again. Give any native consent in the panel that requests it.
-The first command marks that the successor started waiting, then runs `bin/fm-lock.sh wait-release`. With a compatible Firstmate, the outgoing observer requests native transfer to that same live successor. A refused or unavailable transfer retains both panes and the attempt. Before closing, the relay verifies the successor's lock, startup, watchdog, and native proof of acknowledged wakes or an empty set of eligible wakes. Wakes held by a pause stay queued. If the outgoing observation ends after transfer, rerun the printed `--watch` command from the lock-owning successor.
+The first command marks that the successor started waiting, then runs `bin/fm-lock.sh wait-release`.
+Run `--launch` as an ordinary foreground command of the outgoing primary.
+For homes with native transfer, update Firstmate to support `bin/fm-lock.sh transfer --check-owner` before upgrading the relay.
+The launcher checks ownership before opening a pane. Resuming an existing attempt with `--watch` remains available after ownership changes.
+With a compatible Firstmate, the outgoing observer requests native transfer to that same live successor.
+A manual relay retains both panes when transfer is refused or unavailable.
+Before closing, the relay verifies the successor's lock, startup, watchdog, and native wake proof.
+Wakes held by a pause stay queued.
+If the outgoing observation ends after transfer, rerun the printed `--watch` command from the lock-owning successor.
 For a native shared Codex release bound to that same relay by Firstmate, append `--release-receipt /absolute/path/to/outgoing-retired.json` to the printed command. The bound release must have its own native wake proof, and the outgoing pane must still contain the primary that launched the relay.
 When the relay sees the native consent prompt for the launch command, it records a primary action and routes one notice through the configured notification command and quiet hours. An unstarted successor without a verified prompt gets a startup check after 60 seconds. The relay retains the command with the attempt and prints the successor screen and exact `--watch` command. Give any required one-time consent in that pane and continue the same attempt.
 Register `context-relay-lite/relay-check "$FIRSTMATE_HOME"` as a Claude or Codex Stop hook to check the latest model call.
-Register it as `relay-check --auto 840 "$FIRSTMATE_HOME"` with a hook timeout above 840 seconds (900) to have the hook relay the primary itself at the end of the turn that crosses the threshold, with no step from the outgoing model. It acts only inside the process tree that owns the Firstmate session lock and inside Herdr; elsewhere the model is asked as before. An attempt that cannot finish keeps its successor, writes `state/relay-auto.<owner-pid>.log`, hands the model the relay's output and the relay skill's recovery steps, and is not repeated for the same primary.
+Register it as `relay-check --auto 840 "$FIRSTMATE_HOME"` with a hook timeout above 840 seconds (900) to have the hook relay the primary itself at the end of the turn that crosses the threshold, with no step from the outgoing model.
+It acts only inside the process tree that owns the Firstmate session lock and inside Herdr; elsewhere the model is asked as before.
+The successor uses `config/primary-model` and `config/primary-effort` when present, with the transcript model and the harness's default effort as fallbacks.
+An incomplete automatic attempt writes `state/relay-auto.<owner-pid>.log`.
+If startup or readiness expires while the original pane still owns the session lock, the relay closes the failed successor's pane and reaps its recorded process tree, including any private app-server.
+The next threshold Stop can launch a new successor after an expired attempt is retired.
+Earlier failures such as a command that exits before marking startup retain the 120-second retry interval.
 The checker reads `config/relay-lite.json`; the existing `{"threshold_tokens": 250000}` remains effective for both primary harnesses when no per-harness token value is set.
 `context-relay-lite/relay-migrate "$FIRSTMATE_HOME"` keeps that scalar as the primary fallback, sets worker values to zero, retains other fields and copies the previous relay-lite file to `relay-lite.json.before-migration`.
 It also archives the contents of `config/context-relay.json` and `config/umbrales-relevo` under the informational `legacy` key and leaves those files in place for existing readers.
@@ -65,7 +79,8 @@ A model change invalidates an earlier measurement.
 
 For integrations, `relay-check --json "$FIRSTMATE_HOME"` consumes the same hook payload on stdin and returns `relay-lite.check.v1` JSON with `role`, `harness`, `model`, `used_tokens`, `window_tokens`, `percent_used`, `threshold_tokens`, `threshold_percent`, `reached` (the triggered axes), `state` (`reached`, `below`, `unknown`, or `skipped`) and `reason`.
 Unknown numeric values are JSON null; a missing window sets `reason` to `window_unavailable` and state to `unknown` unless a token limit was reached.
-`FM_TASK_ID` selects worker; otherwise the checker only accepts a primary in its Firstmate home.
+`FM_TASK_ID` selects worker.
+For a primary whose shell has left its Firstmate home, the checker verifies the session lock belongs to a process in the hook's ancestry.
 Without `--json`, a reached primary or supervisor limit exits 2 with an instruction on stderr and all other results exit 0, as required by the Stop hook; `stop_hook_active` is skipped.
 A worker in hook mode always exits 0 and prints nothing: Firstmate's integrated relay reads the same check with `--json` and delivers the handoff request through the worker's inbox, and Firstmate owns hook registration, relaunch and notification to the primary.
 The primary uses the existing `/relay` skill.

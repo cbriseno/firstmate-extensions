@@ -8,16 +8,19 @@ that reached its threshold is relayed by this hook itself: the turn's end is a
 safe point, and the hook runs inside the primary's own process tree, as the
 lock handover requires. The outgoing model is not asked to do anything, so a
 relay no longer waits for it to choose the relay over other work. An attempt
-that could not finish is reported to the model with the relay's own output and
-is not repeated for the same primary.
+that could not finish is reported to the model with the relay's own output.
+A later Stop can retry once the relay confirms there is no surviving attempt.
 """
+import fcntl
 import json
 import math
 import os
 import subprocess
 import sys
+import time
 
 TAIL_BYTES = 4 << 20
+RETRY_SECONDS = 120
 
 
 def measurement(transcript):
@@ -177,8 +180,11 @@ def evaluate(home, payload, supervisor=False):
         result.update(state='skipped', reason='stop_hook_active')
         return result
     if role != 'worker' and os.path.realpath(payload.get('cwd') or os.getcwd()) != home:
-        result.update(state='skipped', reason=f'outside_{role}_home')
-        return result
+        # A primary's own shell may change directory. On 10 Dec a Claude primary
+        # left in <home>/state passed 970K tokens with this hook silent at every Stop.
+        if role != 'primary' or lock_owner(home) not in ancestry(os.getpid()):
+            result.update(state='skipped', reason=f'outside_{role}_home')
+            return result
     try:
         try:
             with open(os.path.join(home, 'config/relay-lite.json')) as stream:
@@ -255,6 +261,15 @@ def evaluate(home, payload, supervisor=False):
         return result
 
 
+def lock_owner(home):
+    """The home's session-lock owner PID, or None."""
+    try:
+        with open(os.path.join(home, 'state/.lock')) as stream:
+            return int(stream.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
 def ancestry(pid):
     """This process's ancestors, from a portable ps listing; empty when unknown."""
     try:
@@ -281,12 +296,8 @@ def mark_due(home, result):
     puts the relay ahead of its pending-notice reminder, so the two hooks no
     longer compete for the model's next step.
     """
-    try:
-        with open(os.path.join(home, 'state/.lock')) as stream:
-            owner = int(stream.read().strip())
-    except (OSError, ValueError):
-        return
-    if owner not in ancestry(os.getpid()):
+    owner = lock_owner(home)
+    if owner is None or owner not in ancestry(os.getpid()):
         return
     try:
         with open(os.path.join(home, 'state/.relay-due'), 'w') as stream:
@@ -298,10 +309,8 @@ def mark_due(home, result):
 def auto_relay(home, result, budget):
     """Relay this primary from its Stop hook. Returns the hook's exit and message."""
     fallback = f'Context is {result["used_tokens"]} tokens: relay now (relay skill).'
-    try:
-        with open(os.path.join(home, 'state/.lock')) as stream:
-            owner = int(stream.read().strip())
-    except (OSError, ValueError):
+    owner = lock_owner(home)
+    if owner is None:
         return 2, fallback
     chain = ancestry(os.getpid())
     if not chain:
@@ -309,24 +318,59 @@ def auto_relay(home, result, budget):
     if owner not in chain:
         # The lock already passed to a successor: this session has nothing to relay.
         return 0, ''
-    if not os.environ.get('HERDR_PANE_ID') or not result['harness'] or not result['model']:
+    model = 'configured' if os.path.isfile(os.path.join(home, 'config/primary-model')) else result['model']
+    if not os.environ.get('HERDR_PANE_ID') or not result['harness'] or not model:
         return 2, fallback
     record = os.path.join(home, 'state', f'relay-auto.{owner}.log')
-    if os.path.exists(record):
-        try:
-            with open(record, errors='replace') as stream:
-                earlier = stream.read()[-3000:]
-        except OSError:
-            earlier = ''
-        return 2, (f'{fallback} An automatic relay for this primary did not finish; its output, '
-                   f'with the successor to keep, is in {record}:\n{earlier}')
-    relay = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'relay')
-    effort = 'configured' if os.path.isfile(os.path.join(home, 'config/primary-effort')) else '-'
-    env = dict(os.environ, RELAY_START_SECONDS=str(max(60, min(600, budget - 120))))
     try:
-        run = subprocess.run([relay, '--launch', home, result['harness'], result['model'], effort], cwd=home, env=env,
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=budget)
-        code, output = run.returncode, (run.stdout or '') + (run.stderr or '')
+        with open(os.path.join(home, 'state', '.relay-auto.lock'), 'a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 0, ''
+            if lock_owner(home) != owner:
+                return 0, ''
+            return run_auto_relay(home, result['harness'], model, budget, record, fallback)
+    except OSError as error:
+        return 2, f'{fallback} Cannot read or record automatic relay state: {error}'
+
+
+def run_auto_relay(home, harness, model, budget, record, fallback):
+    relay = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'relay')
+    env = dict(os.environ, RELAY_START_SECONDS=str(max(60, min(600, budget - 120))))
+    deadline = time.monotonic() + budget
+
+    def run_relay(*args, limit=budget, automatic=False):
+        return subprocess.run([relay, *args], cwd=home, env={**env, 'RELAY_AUTO_LAUNCH': str(int(automatic))},
+                              stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True,
+                              timeout=max(0, min(limit, deadline - time.monotonic())))
+
+    def recover():
+        try:
+            result = run_relay('--recover-auto', home, limit=30)
+            if result.returncode == 0:
+                return result.stdout.strip() == 'retry-next-stop', result.stderr
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return None, ''
+
+    recovered, recovery_output = recover()
+    if os.path.exists(record):
+        with open(record, errors='replace') as stream:
+            earlier = stream.read()
+        if recovered is None:
+            return 2, (f'{fallback} An automatic relay for this primary did not finish; its output, '
+                       f'with the successor to keep, is in {record}:\n{earlier[-3000:]}')
+        if (not recovered and 'retry=next-stop' not in earlier.splitlines()[:2]
+                and time.time() - os.stat(record).st_mtime < RETRY_SECONDS):
+            return 0, ''
+    elif recovered is None:
+        return 2, f'{fallback} An existing relay attempt still needs verification.'
+    effort = 'configured' if os.path.isfile(os.path.join(home, 'config/primary-effort')) else '-'
+    try:
+        run = run_relay('--launch', home, harness, model, effort, automatic=True)
+        code, output = run.returncode, recovery_output + (run.stdout or '') + (run.stderr or '')
     except subprocess.TimeoutExpired as expired:
         code = 124
         output = ''.join(part.decode(errors='replace') if isinstance(part, bytes) else (part or '')
@@ -335,12 +379,16 @@ def auto_relay(home, result, budget):
     except OSError as error:
         code, output = 126, f'relay-check: cannot run {relay}: {error}'
     if code == 0:
+        if os.path.exists(record):
+            os.unlink(record)
         return 0, output
-    try:
-        with open(record, 'w') as stream:
-            stream.write(f'exit {code}\n{output}')
-    except OSError:
-        pass
+    recovered, recovery_output = recover() if time.monotonic() < deadline else (None, '')
+    with open(record, 'w') as stream:
+        retry = 'retry=next-stop\n' if recovered else ''
+        stream.write(f'exit {code}\n{retry}{output}{recovery_output}')
+    if recovered is not None:
+        when = 'the next threshold Stop' if recovered else 'a later Stop'
+        return 0 if recovered else 2, f'relay-check: automatic relay exited {code}; {when} will retry. See {record}.'
     return 2, (f'{fallback} The automatic relay exited {code}; keep its successor and follow the relay '
                f'skill from "If it exits with status 1":\n{output[-3000:]}')
 

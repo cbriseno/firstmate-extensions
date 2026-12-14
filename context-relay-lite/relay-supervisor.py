@@ -47,7 +47,7 @@ def belongs(processes, pid, shell):
 def pane_processes(session, pane, deadline):
     result = subprocess.check_output(
         ["herdr", "pane", "process-info", "--pane", pane, "--session", session], text=True,
-        timeout=remaining(deadline),
+        stderr=subprocess.PIPE, timeout=remaining(deadline),
     )
     info = json.loads(result)["result"]["process_info"]
     if info["pane_id"] != pane:
@@ -142,8 +142,10 @@ def native_command(home, marker, predecessor=None):
     close = f'python3 {helper} close-after-ack {root} "$HERDR_PANE_ID" {mark} {old}'
     # A lock wait that expires leaves nothing for this pane to do, so it retires
     # the attempt and closes instead of sitting idle.
-    abandon = f'python3 {helper} abandon {root} "$HERDR_PANE_ID" {mark}'
-    return (f"(cd {root} && printf started > {mark} && {{ {wait} || {{ {abandon}; exit 1; }}; }} && "
+    if os.environ.get("RELAY_AUTO_LAUNCH") != "1":
+        abandon = f'python3 {helper} abandon {root} "$HERDR_PANE_ID" {mark}'
+        wait = f"{{ {wait} || {{ {abandon}; exit 1; }}; }}"
+    return (f"(cd {root} && printf started > {mark} && {wait} && "
             f"FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh && {close})")
 
 
@@ -152,6 +154,24 @@ def drained_proof_supported(home):
         return "--drained" in (Path(home) / "bin/fm-lock.sh").read_text()
     except OSError:
         return False
+
+
+def predecessor_receipt(mark, predecessor):
+    """Find the drain proof and optional native release for this exact attempt."""
+    direct = mark.parent / f".lock-retired.{int(predecessor)}"
+    matches = []
+    for record in [direct, *mark.parent.glob(f"{direct.name}.*")]:
+        try:
+            if record.is_symlink():
+                continue
+            fields = record.read_text().splitlines()
+        except OSError:
+            continue
+        if fields[2:3] == [str(mark)]:
+            proof = fields[4] if len(fields) > 4 else ""
+            receipt = fields[5] if len(fields) > 5 else ""
+            matches.append((proof, receipt))
+    return matches[0] if len(matches) == 1 else ("", "")
 
 
 def close_after_ack(home, pane, marker, predecessor):
@@ -168,10 +188,9 @@ def close_after_ack(home, pane, marker, predecessor):
     (default 1800).
     """
     mark = Path(marker)
-    record = mark.parent / f".lock-retired.{predecessor}"
     log = mark.parent / ".relay-close.log"
-    watch_command = [str(Path(__file__).parent / "relay"), "--watch", home, pane, marker]
-    by_hand = shlex.join(watch_command)
+    watch_args = [str(Path(__file__).parent / "relay"), "--watch", home, pane, marker]
+    watch_command = watch_args
     try:
         limit = int(os.environ.get("RELAY_CLOSE_WAIT_SECONDS", "1800"))
     except ValueError:
@@ -201,44 +220,40 @@ def close_after_ack(home, pane, marker, predecessor):
     os.dup2(devnull, 0)
     deadline = time.monotonic() + limit
     while mark.exists() and time.monotonic() < deadline:
-        try:
-            proof = record.read_text().splitlines()[4:5]
-        except OSError:
-            proof = []
-        if proof in (["acknowledged"], ["empty"]) or (drained and proof and proof[0].startswith("pending ")):
+        proof, receipt = predecessor_receipt(mark, predecessor)
+        watch_command = [*watch_args, "--release-receipt", receipt] if receipt else watch_args
+        if proof in ("acknowledged", "empty") or (drained and proof.startswith("pending ")):
             break
         time.sleep(1)
     else:
         if mark.exists():
             print(f"relay: no acknowledgement after {limit}s; the outgoing primary pane is still open; "
-                  f"close it with: {by_hand}", flush=True)
+                  f"close it with: {shlex.join(watch_command)}", flush=True)
         os._exit(0)
     result = subprocess.run(watch_command, stdin=subprocess.DEVNULL,
                             env={**os.environ, "RELAY_SUCCESSOR_OWNER": vouch})
     if result.returncode:
-        print(f"relay: the outgoing primary pane is still open; close it with: {by_hand}", flush=True)
+        print(f"relay: the outgoing primary pane is still open; close it with: {shlex.join(watch_command)}", flush=True)
     else:
         print("relay: closed the outgoing primary pane", flush=True)
     os._exit(0)
 
 
-def abandon(home, pane, marker):
-    """Retire a primary relay whose successor gave up waiting for the lock.
+def exit_proof(mark):
+    return mark.with_name(f"relay-exit.{mark.name[len('relay-start.'):]}")
 
-    The lock wait expires only while another live session still owns the lock,
-    so the outgoing primary stays and its relay check asks again when its
-    context needs it. The successor removes the attempt's start mark, launch
-    record and open primary action, then closes its own pane, unless that pane
-    holds the lock.
-    """
+
+def abandon(home, pane, marker):
+    """Retire a failed primary relay and resolve its open action."""
     mark = Path(marker)
     if mark.parent.name != "state" or not mark.name.startswith("relay-start.") or not mark.is_file():
         return 1
+    session = os.environ.get("HERDR_SESSION") or "default"
     action(mark, "", "resolve")
     for record in list(launch_records(mark)):
         record.unlink(missing_ok=True)
     mark.unlink(missing_ok=True)
-    session = os.environ.get("HERDR_SESSION") or "default"
+    exit_proof(mark).unlink(missing_ok=True)
     try:
         owner = int((mark.parent / ".lock").read_text().strip())
         holds_lock = belongs(process_table(timeout=5), owner, pane_shell(session, pane, time.monotonic() + 5))
@@ -458,6 +473,136 @@ def primary_launch(mark, incoming, outgoing=None, *, session=None):
     return None
 
 
+def recover_auto(record_path, outgoing):
+    """Inspect this outgoing primary's recorded attempt under the launch lock."""
+    record = Path(record_path)
+    # Serialize action resolution against a concurrent watch opening an action.
+    with record.open() as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not record.exists():
+            return 0
+        return recover_record(record, stream.read().splitlines(), outgoing)
+
+
+def pane_identity(session, pane):
+    shell = pane_shell(session, pane, time.monotonic() + 3)
+    return f"{shell} {process_table(timeout=2)[shell][1]}"
+
+
+def process_identity(value):
+    pid, stamp = value.split(maxsplit=1)
+    if int(pid) <= 1:
+        raise ValueError("invalid relay process identity")
+    return int(pid), stamp
+
+
+def recorded_processes(lines, prefix):
+    return dict(process_identity(line[len(prefix):]) for line in lines if line.startswith(prefix))
+
+
+def reap_processes(targets):
+    """Reap the recorded pane descendants even if closing the pane reparented them."""
+    if not targets:
+        return True
+    for sig, grace in ((signal.SIGTERM, 1), (signal.SIGKILL, 1)):
+        processes = process_table(timeout=2)
+        for pid, stamp in reversed(list(targets.items())):
+            if processes.get(pid, (None, None))[1] == stamp:
+                try:
+                    os.kill(pid, sig)
+                except ProcessLookupError:
+                    pass
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            processes = process_table(timeout=2)
+            if all(processes.get(pid, (None, None))[1] != stamp for pid, stamp in targets.items()):
+                return True
+            time.sleep(0.1)
+    return False
+
+
+def recover_record(record, lines, outgoing):
+    if len(lines) < 3 or "manual-launch" in lines[3:]:
+        return 75
+    incoming, marker = lines[:2]
+    mark = Path(marker)
+    if mark.parent != record.parent or not mark.name.startswith("relay-start."):
+        return 75
+    launch = primary_launch(mark, incoming, outgoing)
+    if mark.is_symlink() or not mark.is_file() or launch is None:
+        return 75
+    session = os.environ.get("HERDR_SESSION") or "default"
+    _, state, _ = firstmate(mark, "")
+    owner = int((state / ".lock").read_text().strip())
+    automatic = recorded_processes(lines[3:], "auto-shell=")
+    # Before the pane birth was recorded, the Stop log proves this was an auto
+    # attempt from this lock owner. Legacy manual attempts remain resumable.
+    if not automatic and not (mark.parent / f"relay-auto.{owner}.log").is_file():
+        return 75
+    started = mark.read_text() == "started"
+    age = time.time() - mark.stat().st_mtime
+    expired = (started and age >= int(os.environ.get("RELAY_WAIT_SECONDS", "30"))
+               or bool(automatic) and not started and age >= int(os.environ.get("RELAY_START_SECONDS", "600")))
+    if not started and mark.stat().st_size:
+        return 75
+    outgoing_shell = pane_shell(session, outgoing, time.monotonic() + 3)
+    try:
+        info = pane_processes(session, incoming, time.monotonic() + 3)
+    except subprocess.CalledProcessError as error:
+        info = None
+        for stream in (error.stdout, error.stderr):
+            try:
+                if json.loads(stream)["error"]["code"] == "pane_not_found":
+                    break
+            except (TypeError, ValueError, KeyError):
+                continue
+        else:
+            return 75
+    processes = process_table(timeout=2)
+    if (not original_process(processes, outgoing_shell, *launch[1:])
+            or not belongs(processes, owner, outgoing_shell)
+            or not belongs(processes, os.getpid(), owner)):
+        return 75
+    targets = recorded_processes(lines[3:], "retire-process=")
+    shell = int(info["shell_pid"]) if info is not None else next(iter(automatic), 0)
+    if info is not None:
+        if (shell <= 1 or shell not in processes or belongs(processes, owner, shell)
+                or belongs(processes, shell, outgoing_shell)
+                or automatic and automatic != {shell: processes[shell][1]}):
+            return 75
+        if not expired and not targets:
+            if started or ("exit-proof" in lines[3:] and not exit_proof(mark).is_file()):
+                return 75
+            # Older records use a returned shell as evidence of command exit.
+            if {int(process["pid"]) for process in info["foreground_processes"]} != {shell}:
+                return 75
+    if shell in processes and (info is not None or automatic.get(shell) == processes[shell][1]):
+        for pid, (_, stamp) in processes.items():
+            if belongs(processes, pid, shell):
+                targets[pid] = stamp
+        # Store the snapshot before closing; a retry can reap a reparented
+        # app-server by its original PID and birth time.
+        with record.open("a") as output:
+            output.writelines(f"retire-process={pid} {stamp}\n" for pid, stamp in targets.items()
+                              if f"retire-process={pid} {stamp}" not in lines)
+    if any(processes.get(pid, (None, None))[1] == stamp and belongs(processes, pid, outgoing_shell)
+           for pid, stamp in targets.items()):
+        return 75
+    if info is not None and subprocess.run(
+            ["herdr", "pane", "close", incoming, "--session", session], timeout=5).returncode:
+        return 75
+    if not reap_processes(targets):
+        return 75
+    action(mark, "", "resolve")
+    record.unlink(missing_ok=True)
+    mark.unlink(missing_ok=True)
+    exit_proof(mark).unlink(missing_ok=True)
+    print(f"relay: retired the failed successor in pane {incoming}", file=sys.stderr)
+    if started or expired:
+        print("retry-next-stop")
+    return 0
+
+
 def original_process(processes, shell, pid, stamp):
     return processes.get(pid, (None, None))[1] == stamp.strip() and belongs(processes, pid, shell)
 
@@ -483,7 +628,7 @@ TRANSFERRED = object()
 TRANSFER_REFUSED = object()
 
 
-def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline):
+def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline, allow_transfer=True):
     mark = Path(marker)
     home, state, env = firstmate(mark, "")
     if mark.read_text() != "started":
@@ -511,7 +656,7 @@ def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline)
                         and (belongs(processes, os.getpid(), owner) or vouched))
     if not (outgoing_caller or successor_caller):
         return 75
-    if native_transfer and outgoing_caller and belongs(processes, owner, outgoing_shell):
+    if allow_transfer and native_transfer and outgoing_caller and belongs(processes, owner, outgoing_shell):
         foreground = incoming_info.get("foreground_processes", [])
         candidate = int(foreground[0]["pid"]) if foreground else 0
         if (belongs(processes, os.getpid(), owner)
@@ -641,6 +786,8 @@ def watch(seconds, *args):
     period = int(seconds)
     deadline = time.monotonic() + period
     verify = observe if len(args) == 6 else observe_primary
+    automatic = verify is observe_primary and os.environ.get("RELAY_AUTO_LAUNCH") == "1"
+    options_for_verify = {}
     outgoing, pane, marker, *options = args
     mark = Path(marker)
     if verify is observe_primary and primary_launch(mark, pane, outgoing) is None:
@@ -667,11 +814,13 @@ def watch(seconds, *args):
                                          - (time.time() - mark.stat().st_mtime))
     session = os.environ.get("HERDR_SESSION") or "default"
     while mark.exists():
+        if verify is observe_primary and exit_proof(mark).is_file() and not mark.stat().st_size:
+            break
         if settling and mark.stat().st_size:
             settling = False
             deadline = max(deadline, time.monotonic() + period)
         try:
-            result = verify(*args, deadline=max(deadline, fallback) if settling else deadline)
+            result = verify(*args, deadline=max(deadline, fallback) if settling else deadline, **options_for_verify)
         except (OSError, ValueError, KeyError, subprocess.SubprocessError):
             result = 75
         if result is TRANSFERRED:
@@ -682,7 +831,10 @@ def watch(seconds, *args):
                   "its pending wakes.", file=sys.stderr)
             return 0
         if result is TRANSFER_REFUSED:
-            deadline = time.monotonic()
+            if automatic:
+                options_for_verify["allow_transfer"] = False
+            else:
+                deadline = time.monotonic()
             result = 75
         if result != 75:
             return result
@@ -705,9 +857,9 @@ def watch(seconds, *args):
                     continue
                 break
         elif time.monotonic() >= deadline:
-            if record:
+            if record and not automatic:
                 follow_up(mark, pane, handoff, record, "readiness", command)
-            if verify is observe_primary:
+            if verify is observe_primary and not automatic:
                 report_lock_wait(mark, state, outgoing, session)
             break
         time.sleep(max(0, min(1, (fallback if settling else deadline) - time.monotonic())))
@@ -738,7 +890,12 @@ if __name__ == "__main__":
     if args[0] == "abandon":
         sys.exit(abandon(*args[1:]))
     try:
+        if args[0] == "pane-identity":
+            print(pane_identity(*args[1:]))
+            sys.exit(0)
+        if args[0] == "recover-auto":
+            sys.exit(recover_auto(*args[1:]))
         sys.exit(watch(*args))
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         print(f"relay: could not finish observation: {error}", file=sys.stderr)
         sys.exit(75)

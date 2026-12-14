@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 here = Path(__file__).resolve().parents[1]
 claude_row = {'type': 'assistant', 'message': {'usage': {
@@ -35,13 +36,27 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
         assert check(row, 290000, stop_hook_active=True).returncode == 0, 'never block twice in a row'
         assert check(row, 290000, cwd='/').returncode == 0, 'only the primary in its home'
 
+    # On 10 Dec a Claude primary whose shell had moved into <home>/state passed
+    # 970K tokens while this hook saw another directory at every Stop.
+    (home / 'state').mkdir(exist_ok=True)
+    (home / 'state/.lock').write_text(f'{os.getpid()}\n')
+    result = check(claude_row, 290000, cwd=str(home / 'state'))
+    assert result.returncode == 2 and 'relay now' in result.stderr, 'the lock owner relays from any directory'
+    (home / 'state/.lock').write_text('1\n')
+    assert check(claude_row, 290000, cwd=str(home / 'state')).returncode == 0, 'another session stays silent'
+    (home / 'state/.lock').unlink()
+    (home / 'state/.relay-due').unlink()
+
     # --auto: the Stop hook relays the primary itself, only from inside the lock owner's
     # process tree, and reports an unfinished attempt instead of repeating it.
     auto_dir = home / 'auto-bin'
     auto_dir.mkdir()
     shutil.copy(here / 'relay-check', auto_dir / 'relay-check')
     calls = home / 'relay-calls'
-    (auto_dir / 'relay').write_text('#!/bin/sh\nprintf "%s|%s\\n" "$*" "$RELAY_START_SECONDS" >> "$RELAY_CALLS"\n'
+    (auto_dir / 'relay').write_text('#!/bin/sh\nif [ "$1" = --recover-auto ]; then\n'
+                                    '  [ ! -e "$RELAY_CALLS.failed" ] && exit 0; exit 75\nfi\n'
+                                    'printf "%s|%s\\n" "$*" "$RELAY_START_SECONDS" >> "$RELAY_CALLS"\n'
+                                    '[ "$RELAY_EXIT" = 0 ] || touch "$RELAY_CALLS.failed"\n'
                                     'echo "relay output $RELAY_EXIT"\nexit "$RELAY_EXIT"\n')
     (auto_dir / 'relay').chmod(0o755)
     (home / 'state').mkdir(exist_ok=True)
@@ -73,6 +88,7 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     result = auto(os.getpid(), 0)
     assert result.returncode == 2 and 'did not finish' in result.stderr, result
     assert len(calls.read_text().splitlines()) == 2, 'an unfinished relay was attempted again'
+    calls.with_suffix('.failed').unlink()
     (home / f'state/relay-auto.{os.getpid()}.log').unlink()
     stranger = subprocess.Popen(['sleep', '30'])
     try:
@@ -278,13 +294,16 @@ if command == 'split':
     print(json.dumps({'result': {'pane': {'pane_id': 'new-pane'}}}))
 elif command == 'process-info':
     shell = os.environ.get('FAKE_INCOMING_SHELL_PID') if sys.argv[4] == 'new-pane' else None
+    if shell and os.environ.get('FAKE_RETRY_SHELL_PID') and 'pane split old-pane' in Path(os.environ['HERDR_LOG']).read_text():
+        shell = os.environ['FAKE_RETRY_SHELL_PID']
+    idle = shell and os.environ.get('FAKE_INCOMING_IDLE')
     if sys.argv[4] == 'old-pane' and os.environ.get('FAKE_REUSED_SHELL_PID'):
         reads = Path(os.environ['HERDR_LOG']).read_text().count('pane process-info --pane old-pane')
         if reads > 1:
             shell = os.environ['FAKE_REUSED_SHELL_PID']
     print(json.dumps({'result': {'process_info': {
         'pane_id': sys.argv[4], 'shell_pid': int(shell or os.environ['FAKE_SHELL_PID']),
-        'foreground_processes': [{'pid': int(os.environ.get('FAKE_PID', '4242'))}],
+        'foreground_processes': [{'pid': int(shell if idle else os.environ.get('FAKE_PID', '4242'))}],
     }}}))
 elif command == 'close' and os.environ.get('FAKE_REJECT_CLOSE'):
     sys.exit(int(os.environ['FAKE_REJECT_CLOSE']))
@@ -300,6 +319,12 @@ elif command == 'run' and os.environ.get('HERDR_RUN_FILE'):
         next(Path(os.environ['RELAY_HOME']).glob('state/relay-start.*')).write_text('started')
 elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     next(Path(os.environ['RELAY_HOME']).glob('state/relay-start.*')).write_text('started')
+    if os.environ.get('FAKE_TRANSFER_OWNER'):
+        state = Path(os.environ['RELAY_HOME']) / 'state'
+        owner = os.environ['FAKE_TRANSFER_OWNER'] + "\\n"
+        for name in ('.lock', '.session-start-complete', 'continuity-owner'):
+            (state / name).write_text(owner)
+        (state / 'watcher-ready').touch()
 ''')
     (fake / 'herdr').chmod(0o755)
     env.update(PATH=f'{fake}:{env["PATH"]}', HERDR_PANE_ID='old-pane', HERDR_LOG=str(log),
@@ -332,6 +357,169 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
     assert not (home / 'state/relay-launch.lock').exists()
     retained.unlink()
     mark.unlink()
+
+    # Replay a pre-update automatic failure, with a live successor at first
+    # and then the same pane back at its interactive shell.
+    state = home / 'state'
+    outgoing = subprocess.Popen(
+        [sys.executable, '-u', '-c', '''import json, subprocess, sys
+for line in sys.stdin:
+    args, payload, env = json.loads(line)
+    result = subprocess.run(args, input=payload, env=env, capture_output=True, text=True, timeout=45)
+    print(json.dumps([result.returncode, result.stdout, result.stderr]))
+'''], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    owner = outgoing.pid
+    (state / '.lock').write_text(f'{owner}\n')
+    (home / 'config/relay-lite.json').write_text('{"threshold_tokens": 290000}')
+    (home / 'config/primary-model').write_text('gpt-configured\n')
+    (home / 'config/primary-effort').write_text('high\n')
+    transcript.write_text(json.dumps({'type': 'turn_context', 'payload': {'model': 'gpt-predecessor'}})
+                          + '\n' + json.dumps(codex_row) + '\n')
+    payload = json.dumps({'transcript_path': str(transcript), 'cwd': str(state)})
+    owner_stamp = subprocess.check_output([shutil.which('ps'), '-o', 'lstart=', '-p', str(owner)],
+                                          env={**env, 'LC_ALL': 'C', 'TZ': 'UTC'}, text=True).rstrip('\n')
+    key = base64.urlsafe_b64encode(f'old-pane\x000\x00{owner}\x00{owner_stamp}'.encode()).decode().rstrip('=')
+    retained = state / f'relay-launch.{key}'
+    mark = state / 'relay-start.legacy'
+    mark.touch()
+    retained.write_text(f'new-pane\n{mark}\n{owner_stamp}\n')
+    failure_log = state / f'relay-auto.{owner}.log'
+    failure_log.write_text('exit 1\nold relay output\n')
+    open_action = state / 'primary-actions/relay' / mark.name
+    open_action.parent.mkdir(parents=True)
+    open_action.touch()
+    action_tool = fake / 'fm-primary-action.sh'
+    action_tool.write_text('#!/bin/bash\n[ "$1 $2" = "resolve relay" ] || exit 1\n'
+                           'rm -- "$FM_STATE_OVERRIDE/primary-actions/relay/$3"\n')
+    log.write_text('')
+    # A qualified Codex launcher has an app-server child in its own session.
+    incoming = subprocess.Popen(
+        [sys.executable, '-c', 'import subprocess, sys; '
+         'child = subprocess.Popen(["sleep", "120"], start_new_session=True); '
+         'print(child.pid, flush=True); sys.stdin.read()'],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    app_server = int(incoming.stdout.readline())
+    next_incoming = subprocess.Popen(['cat'], stdin=subprocess.PIPE)
+    fresh_incoming = None
+    verified_incoming = None
+    try:
+        auto_env = {**resume_env, 'FAKE_PID': str(owner), 'FAKE_INCOMING_SHELL_PID': str(incoming.pid),
+                    'FAKE_SHELL_PID': str(owner), 'FAKE_START': owner_stamp, 'RELAY_WAIT_SECONDS': '10'}
+
+        def automatic(extra=None):
+            args = [str(here / 'relay-check'), '--auto', '300', str(home)]
+            outgoing.stdin.write(json.dumps([args, payload, {**auto_env, **(extra or {})}]) + '\n')
+            outgoing.stdin.flush()
+            return subprocess.CompletedProcess(args, *json.loads(outgoing.stdout.readline()))
+
+        live = automatic()
+        assert live.returncode == 2 and 'old relay output' in live.stderr and mark.is_file(), live
+        mark.write_text('started')
+        fresh = automatic()
+        assert fresh.returncode == 2 and mark.exists() and incoming.poll() is None, fresh
+        os.utime(mark, (1, 1))
+        legacy = retained.read_text()
+        retained.write_text(legacy + 'manual-launch\n')
+        manual = automatic()
+        assert manual.returncode == 2 and mark.exists() and incoming.poll() is None
+        retained.write_text(legacy)
+        # A legacy started attempt is retired and retried on the very next Stop.
+        log.write_text('')
+        retried = automatic({'RELAY_WAIT_SECONDS': '1', 'FAKE_INCOMING_SHELL_PID': str(owner)})
+        assert 'pane close new-pane' not in log.read_text(), 'an alias of the outgoing pane must stay open'
+        assert retried.returncode == 2 and mark.exists(), retried
+        log.write_text('')
+        retried = automatic({'RELAY_WAIT_SECONDS': '1', 'FAKE_RETRY_SHELL_PID': str(next_incoming.pid)})
+        calls = log.read_text()
+        assert 'pane close new-pane' in calls and 'pane split old-pane' in calls, retried
+        assert calls.index('pane close new-pane') < calls.index('pane split old-pane')
+        incoming.wait(timeout=5)
+        server_status = subprocess.run(['ps', '-p', str(app_server), '-o', 'stat='],
+                                       capture_output=True, text=True).stdout.strip()
+        assert not server_status or server_status.startswith('Z'), server_status
+        assert not mark.exists() and not open_action.exists()
+        # Keep the existing command-exit and retry-backoff scenario separate.
+        for path in state.glob('relay-*'):
+            path.unlink()
+        incoming = subprocess.Popen(['cat'], stdin=subprocess.PIPE)
+        auto_env['FAKE_INCOMING_SHELL_PID'] = str(incoming.pid)
+        mark.touch()
+        retained.write_text(f'new-pane\n{mark}\n{owner_stamp}\n')
+        failure_log.write_text('exit 1\nold relay output\n')
+        open_action.touch()
+        log.write_text('')
+        idle = {'FAKE_INCOMING_IDLE': '1'}
+        retired = automatic(idle)
+        assert retired.returncode == 0 and not mark.exists() and not retained.exists(), retired
+        assert not open_action.exists() and 'pane close new-pane' in log.read_text(), log.read_text()
+        assert 'pane split' not in log.read_text(), 'a dead successor bypassed the retry interval'
+        assert automatic(idle).returncode == 0
+        assert 'pane split' not in log.read_text(), 'the next Stop opened a pane during the retry interval'
+        action_tool.unlink()
+        os.utime(failure_log, (1, 1))
+        log.write_text('')
+        fresh_incoming = subprocess.Popen(['cat'], stdin=subprocess.PIPE)
+        auto_env['FAKE_INCOMING_SHELL_PID'] = str(fresh_incoming.pid)
+        retried = automatic({'RELAY_WAIT_SECONDS': '1'})
+        assert retried.returncode == 0 and 'pane split' in log.read_text(), retried
+        assert '-m gpt-configured -c model_reasoning_effort=high' in log.read_text(), log.read_text()
+        fresh_incoming.wait(timeout=5)
+        assert 'next threshold Stop' in retried.stderr and not list(state.glob('relay-start.*')), retried
+        # A transferred retry closes its outgoing pane after native proof.
+        # Herdr's foreground PID can differ from the actual lock owner.
+        verified_incoming = subprocess.Popen(['cat'], stdin=subprocess.PIPE)
+        for name in ('fm-lock-transfer.sh', 'fm-lock-transfer-ack-lib.sh'):
+            (fake / name).touch()
+        (fake / 'fm-lock.sh').write_text(
+            '#!/bin/bash\n[ "$*" != "transfer --check-owner" ] || exit 0\n'
+            '[ "$1" = transfer-ack ] && [ "$3" = "$FAKE_TRANSFER_OWNER" ] && '
+            '[ "$4" = --drained ] && [ "$(cat "$2")" = started ] && echo drained\n')
+        (fake / 'fm-wake-lib.sh').write_text(
+            'fm_pid_identity() { echo "$1"; }\nfm_watcher_healthy() { test -e "$1/watcher-ready"; }\n')
+        (fake / 'fm-primary-wake-lib.sh').write_text(
+            'fm_primary_continuity_owns() { test "$2" = "$(cat "$1/continuity-owner")"; }\n')
+        log.write_text('')
+        success = automatic({'FAKE_PID': '99999999', 'FAKE_TRANSFER_OWNER': str(verified_incoming.pid),
+                             'FAKE_INCOMING_SHELL_PID': str(verified_incoming.pid)})
+        calls = log.read_text()
+        assert success.returncode == 0 and 'pane close old-pane --session test-relay' in calls, success.stderr
+        assert 'pane split old-pane' in calls and 'pane close new-pane' not in calls, calls
+        assert verified_incoming.poll() is None and not failure_log.exists()
+        assert not list(state.glob('relay-start.*')) and not list(state.glob('relay-launch.*'))
+        for name in ('fm-lock.sh', 'fm-lock-transfer.sh', 'fm-lock-transfer-ack-lib.sh', 'fm-wake-lib.sh',
+                     'fm-primary-wake-lib.sh'):
+            (fake / name).unlink()
+        for name in ('.session-start-complete', 'continuity-owner', 'watcher-ready'):
+            (state / name).unlink()
+    finally:
+        outgoing.terminate()
+        outgoing.wait(timeout=5)
+        incoming.terminate()
+        incoming.wait(timeout=5)
+        next_incoming.terminate()
+        next_incoming.wait(timeout=5)
+        if fresh_incoming is not None:
+            fresh_incoming.terminate()
+            fresh_incoming.wait(timeout=5)
+        if verified_incoming is not None:
+            verified_incoming.terminate()
+            verified_incoming.wait(timeout=5)
+        try:
+            os.kill(app_server, 15)
+        except ProcessLookupError:
+            pass
+    failure_log.unlink(missing_ok=True)
+    (state / '.lock').unlink()
+    (home / 'config/primary-model').unlink()
+    (home / 'config/primary-effort').unlink()
+    for path in state.glob('relay-*'):
+        path.unlink()
+    print('PASS: expired automatic successor, detached process cleanup, retry and verified outgoing close',
+          flush=True)
+    if '--auto-focal' in sys.argv[1:]:
+        sys.exit(0)
     for index, (harness, flag) in enumerate((('claude', '--effort high'), ('codex', '--no-daemon -m m1 -c model_reasoning_effort=high'))):
         env['FAKE_PID'] = str(4242 + index)
         log.write_text('')
@@ -347,11 +535,36 @@ elif command == 'run' and os.environ['FAKE_STARTED'] == 'yes':
         for retained in (home / 'state').glob('relay-*'):
             retained.unlink()
 
+    # A Firstmate home's own launcher starts the successor with its settings.
+    launcher = home / 'bin/fm-primary-launch.sh'
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text('#!/usr/bin/env bash\n')
+    launcher.chmod(0o755)
+    (home / 'config/primary-model').write_text('sonnet[1m]\n')
+    (home / 'config/primary-effort').write_text('high\n')
+    env['FAKE_PID'] = '4250'
+    log.write_text('')
+    env.update(FAKE_AGENT='claude', FAKE_SCREEN=str(here / 'tests/startup-dialogs/claude.txt'))
+    result = subprocess.run(command + ['claude', 'configured', 'configured'],
+                            env=env, capture_output=True, text=True, timeout=10)
+    assert result.returncode == 1, result.stderr
+    run = log.read_text().splitlines()[2]
+    import shlex
+    args = shlex.split(run)
+    launcher_at = args.index(str(launcher))
+    assert args[launcher_at + 1:launcher_at + 6] == ['claude', '--model', 'sonnet[1m]', '--effort', 'high'], run
+    (home / 'config/primary-model').unlink()
+    (home / 'config/primary-effort').unlink()
+    launcher.unlink()
+    for retained in (home / 'state').glob('relay-*'):
+        retained.unlink()
+
     # U-D / issue 13: the successor waits for the live owner the session lock records,
     # not for the pane's foreground pid (here a pid that is already gone).
-    import re, shlex, time
+    import re, time
     (home / 'bin/fm-lock.sh').write_text("""#!/usr/bin/env bash
 # fake with wait-release: owner is live while state/owner-live exists
+[ "$*" != "transfer --check-owner" ] || exit 0
 [ "$1" = wait-release ] || exit 2
 echo "$$" >> "$RELAY_HOME/state/wait-calls"
 while [ -e "$RELAY_HOME/state/owner-live" ]; do
@@ -371,7 +584,7 @@ done
     result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 1, result.stderr
     pane_command = shlex.split(run_file.read_text())
-    prompt = pane_command[-1]
+    prompt = next(arg for arg in pane_command if arg.startswith('Take the firstmate role.'))
     start_command = re.search(r'`([^`]+)`', prompt).group(1)
     assert 'fm-lock.sh wait-release' in start_command and 'kill -0' not in start_command, start_command
     assert f'command={start_command}' in next((home / 'state').glob('relay-launch.*')).read_text().splitlines()
@@ -381,6 +594,8 @@ done
     assert '.relay-close.log' in prompt and 'only if that log' in prompt and 'Then verify this same relay' not in prompt, prompt
     state = home / 'state'
     wait_calls, starts, owner = state / 'wait-calls', state / 'session-starts', state / 'owner-live'
+    shared_release = state / '.lock-retired.99999999.1234'
+    shared_receipt = home / 'release proof' / 'outgoing-retired.json'
     for scenario in ('owner exits', 'owner stays live'):
         wait_calls.unlink(missing_ok=True); starts.unlink(missing_ok=True)
         owner.write_text('live')
@@ -401,6 +616,8 @@ done
         if scenario == 'owner exits':
             time.sleep(0.5)
             assert successor.poll() is None and not starts.exists(), 'must keep waiting while the real owner is live'
+            relay_mark = next(state.glob('relay-start.*'))
+            shared_release.write_text(f'old-identity\n77\n{relay_mark}\nnext-identity\n\n{shared_receipt}\nthread\n')
             owner.unlink()
             _, error = successor.communicate(timeout=10)
             assert successor.returncode == 0 and starts.read_text() == 'started-session\n', error
@@ -412,8 +629,11 @@ done
             for _ in range(50):
                 if close_log.exists() and 'still open' in close_log.read_text(): break
                 time.sleep(0.1)
-            assert 'still open' in close_log.read_text() and '--watch' in close_log.read_text(), close_log.read_text()
+            close_report = close_log.read_text()
+            assert 'still open' in close_report and '--watch' in close_report, close_report
+            assert f'--release-receipt {shlex.quote(str(shared_receipt))}' in close_report, close_report
             close_log.unlink()
+            shared_release.unlink()
         else:
             _, error = successor.communicate(timeout=10)
             assert successor.returncode == 1 and not starts.exists(), 'a live owner at timeout never starts the session'
@@ -430,12 +650,14 @@ done
         owner.unlink(missing_ok=True)
         (state / 'wait-timeout').unlink(missing_ok=True)
     # A Firstmate without wait-release keeps the previous wait on the outgoing pid.
+    for name in ('fm-lock-transfer.sh', 'fm-lock-transfer-ack-lib.sh'): (home / 'bin' / name).unlink()
     (home / 'bin/fm-lock.sh').write_text('#!/usr/bin/env bash\necho acquire\n')
     for mark in state.glob('relay-start.*'): mark.unlink()
     for record in state.glob('relay-launch.*'): record.unlink()
     result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 1, result.stderr
-    legacy = re.search(r'`(.*)`', shlex.split(run_file.read_text())[-1], re.S).group(1)
+    prompt = next(arg for arg in shlex.split(run_file.read_text()) if arg.startswith('Take the firstmate role.'))
+    legacy = re.search(r'`(.*)`', prompt, re.S).group(1)
     assert 'wait-release' not in legacy and 'kill -0 99999999' in legacy, legacy
     for name in ('fm-lock.sh', 'fm-session-start.sh'): (home / 'bin' / name).unlink()
     del env['HERDR_RUN_FILE']
@@ -546,7 +768,7 @@ done
         'fm_pid_identity() { echo "$1"; }\nfm_watcher_healthy() { test -e "$1/watcher-ready"; }\n')
     (fake / 'fm-primary-wake-lib.sh').write_text(
         'fm_primary_continuity_owns() { test "$2" = "$(cat "$1/continuity-owner")"; }\n')
-    with subprocess.Popen(['sleep', '30']) as successor:
+    with subprocess.Popen(['cat'], stdin=subprocess.PIPE) as successor:
         try:
             mark = state / 'relay-start.primary-ready'
             old_pid = os.getpid()
@@ -582,7 +804,7 @@ done
             for unproved in ('', 'pending 5', 'acknowledged extra'):
                 retained = subprocess.run(watch, env={**proof, 'NATIVE_ACK': unproved},
                                           capture_output=True, timeout=10)
-                assert retained.returncode == 1, 'retain the predecessor without the successor’s native ack'
+                assert retained.returncode == 1, (unproved, retained.returncode, retained.stderr)
                 assert 'pane close' not in log.read_text() and mark.exists() and record.exists()
             (state / '.wake-queue').write_text('pending wake retained\n')
             kept = record.read_bytes(), mark.read_bytes(), (state / '.wake-queue').read_bytes()
@@ -623,7 +845,7 @@ done
             utc = {**os.environ, 'LC_ALL': 'C', 'TZ': 'UTC'}
             owner_stamp = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(successor.pid)],
                                                   env=utc, text=True).strip()
-            with subprocess.Popen(['sleep', '30']) as outgoing:
+            with subprocess.Popen(['cat'], stdin=subprocess.PIPE) as outgoing:
                 try:
                     out_stamp = subprocess.check_output(['ps', '-o', 'lstart=', '-p', str(outgoing.pid)],
                                                         env=utc, text=True).rstrip('\n')
@@ -764,9 +986,10 @@ done
     }
     for key in overrides:
         sup_env.pop(key, None)
-    (fake / 'claude').write_text('#!/usr/bin/env python3\nimport json, os\n'
-                                'print(json.dumps({k: v for k, v in os.environ.items() if k.startswith("FM_")}))\n')
+    (fake / 'claude').write_text('#!/usr/bin/env python3\nimport json, os, sys\n'
+                                'print(json.dumps([sys.argv[-1], {k: v for k, v in os.environ.items() if k.startswith("FM_")}]))\n')
     (fake / 'claude').chmod(0o755)
+    assert shutil.which('claude', path=env['PATH']) == str(fake / 'claude')
     other_fm_home = home / 'other Firstmate'
     other_fm_home.mkdir()
     for mode, language, expected in (
@@ -800,7 +1023,12 @@ done
                                  str(handoff), '999999999'],
                                 cwd=home, env=launch_env, capture_output=True, text=True, timeout=10)
         assert result.returncode == 1 and 'this primary stays' in result.stderr, result.stderr
-        prompt = shlex.split(run_file.read_text())[-1]
+        # Bash 3.2 can quote non-ASCII prompts with ANSI-C escapes. Read
+        # the argument received by the fake harness after Bash expands it.
+        pane_env = {'PATH': env['PATH'], 'FM_STATE_OVERRIDE': '/different-server-state'}
+        launch = subprocess.run(['bash', '-c', run_file.read_text()], env=pane_env,
+                                check=True, capture_output=True, text=True, timeout=10)
+        prompt, received = json.loads(launch.stdout)
         assert 'CLAUDE.md' in prompt, prompt
         started = next((sup / 'state').glob('relay-start.*'))
         if official:
@@ -808,10 +1036,6 @@ done
             assert prompt.count('relay-ready') == 1 and '--ready' not in prompt and '<your-vigilance-pid>' not in prompt, prompt
             native_command = re.search(r'`([^`]+)`', prompt).group(1)
             assert f'command={native_command}' in next((sup / 'state').glob('relay-launch.*')).read_text().splitlines()
-            pane_env = {'PATH': env['PATH'], 'FM_STATE_OVERRIDE': '/different-server-state'}
-            launch = subprocess.run(['bash', '-c', run_file.read_text()], env=pane_env,
-                                    check=True, capture_output=True, text=True, timeout=10)
-            received = json.loads(launch.stdout)
             assert received.get('FM_HOME') == str(fm_home), received
             assert received.get('FM_RELAY_LITE') == str(here / 'relay'), received
             expected_overrides = overrides if mode == 'owned' else dict.fromkeys(overrides, '')
