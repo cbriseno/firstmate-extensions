@@ -26,13 +26,21 @@ def wait_for(predicate, log):
 
 # A single foreground wrapper can host two independent clients. Neither
 # client can be inferred from the order of Herdr's foreground list.
-select_waiter = runpy.run_path(str(relay.with_name("relay-supervisor.py")))["waiting_foreground"]
+supervisor = runpy.run_path(str(relay.with_name("relay-supervisor.py")))
+select_waiter = supervisor["waiting_foreground"]
 tree = {pid: (parent, "") for pid, parent in ((3, 1), (4, 3), (5, 4), (6, 3), (7, 6))}
 wait = "bash bin/fm-lock.sh wait-release"
 with patch("subprocess.check_output", return_value=f"5 {wait}\n7 {wait}\n"):
     assert select_waiter(firstmate, tree, {3, 4, 6}, time.monotonic() + 5) is None
 with patch("subprocess.check_output", return_value=f"5 {wait}\n7 bash other/fm-lock.sh wait-release\n"):
     assert select_waiter(firstmate, tree, {3, 4, 6}, time.monotonic() + 5) == 4
+
+stamp = "Mon Dec 14 12:34:56 2026"
+with patch("subprocess.check_output", return_value=f"4 3 S {stamp}    \n3 1 S {stamp}    \n"):
+    padded = supervisor["process_table"]()
+    assert supervisor["original_process"](padded, 3, 4, stamp + "    "), "macOS padded process time"
+    assert not supervisor["original_process"](padded, 3, 4, stamp.replace("56", "57"))
+    assert not supervisor["original_process"](padded, 9, 4, stamp)
 
 
 with tempfile.TemporaryDirectory(prefix="primary-transfer-") as scratch:
@@ -42,6 +50,20 @@ with tempfile.TemporaryDirectory(prefix="primary-transfer-") as scratch:
     state.mkdir(parents=True)
     (home / "bin").symlink_to(firstmate / "bin")
     (root / "claude").symlink_to(shutil.which("bash"))
+    # Keep actual processes, ancestry and launch records. Reproduce the BSD
+    # padding on both the single-PID and the complete table's last field.
+    ps = root / "ps"
+    ps.write_text("""#!/usr/bin/env python3
+import subprocess, sys
+args = [""" + repr(shutil.which("ps")) + """, *sys.argv[1:]]
+result = subprocess.run(args, stdout=subprocess.PIPE)
+data = result.stdout
+if any(field.endswith("lstart=") for field in args):
+    data = data.replace(b"\\n", b"    \\n")
+sys.stdout.buffer.write(data)
+sys.exit(result.returncode)
+""")
+    ps.chmod(0o755)
     terminal = root / "herdr"
     log = root / "calls"
     terminal.write_text(r"""#!/usr/bin/env bash

@@ -31,7 +31,10 @@ def process_table(timeout=None):
     processes = {}
     for line in output.splitlines():
         pid, parent, status, stamp = line.split(None, 3)
-        if not status.startswith("Z"):
+        # BSD ps can pad the final lstart column. Keep the original launch
+        # record intact and compare the complete timestamp without padding.
+        stamp = stamp.strip()
+        if stamp and not status.startswith("Z"):
             processes[int(pid)] = (int(parent), stamp)
     return processes
 
@@ -501,7 +504,8 @@ def pane_identity(session, pane):
 
 def process_identity(value):
     pid, stamp = value.split(maxsplit=1)
-    if int(pid) <= 1:
+    stamp = stamp.strip()
+    if int(pid) <= 1 or not stamp:
         raise ValueError("invalid relay process identity")
     return int(pid), stamp
 
