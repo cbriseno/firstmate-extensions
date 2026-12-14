@@ -617,7 +617,7 @@ def original_process(processes, shell, pid, stamp):
 
 
 def waiting_foreground(home, processes, candidates, deadline):
-    """Return the unique foreground process containing the official wait."""
+    """Find the nearest foreground ancestor of each official lock wait."""
     waiting = set()
     rows = subprocess.check_output(["ps", "-A", "-ww", "-o", "pid=,command="], text=True, timeout=remaining(deadline))
     for row in rows.splitlines():
@@ -630,7 +630,15 @@ def waiting_foreground(home, processes, candidates, deadline):
             continue
         if (len(argv) == 2 or (len(argv) == 3 and Path(argv[0]).name == "bash")) and argv[-2:] in (
                 ["bin/fm-lock.sh", "wait-release"], [str(home / "bin/fm-lock.sh"), "wait-release"]):
-            waiting.update(pid for pid in candidates if belongs(processes, int(fields[0]), pid))
+            # Herdr may list both the launch shell and the harness above the
+            # same wait. Resolve each chain independently. Two waiting clients
+            # remain ambiguous, and Firstmate still validates the selected PID.
+            pid = int(fields[0])
+            while pid in processes and pid > 1:
+                pid = processes[pid][0]
+                if pid in candidates:
+                    waiting.add(pid)
+                    break
     return waiting.pop() if len(waiting) == 1 else None
 
 

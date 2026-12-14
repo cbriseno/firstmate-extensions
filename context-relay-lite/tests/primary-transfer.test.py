@@ -7,10 +7,34 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
+import uuid
+import runpy
+from unittest.mock import patch
 
 
 relay = Path(__file__).resolve().parents[1] / "relay"
 firstmate = Path(os.environ["FIRSTMATE_ROOT"]).resolve()
+
+
+def wait_for(predicate, log):
+    deadline = time.monotonic() + 25
+    while not predicate():
+        assert time.monotonic() < deadline, log.read_text() if log.exists() else log
+        time.sleep(0.05)
+
+
+# A single foreground wrapper can host two independent clients. Neither
+# client can be inferred from the order of Herdr's foreground list.
+select_waiter = runpy.run_path(str(relay.with_name("relay-supervisor.py")))["waiting_foreground"]
+tree = {pid: (parent, "") for pid, parent in ((3, 1), (4, 3), (5, 4), (6, 3), (7, 6))}
+wait = "bash bin/fm-lock.sh wait-release"
+with patch("subprocess.check_output", return_value=f"5 {wait}\n7 {wait}\n"):
+    assert select_waiter(firstmate, tree, {3, 4, 6}, time.monotonic() + 5) is None
+with patch("subprocess.check_output", return_value=f"5 {wait}\n7 bash other/fm-lock.sh wait-release\n"):
+    assert select_waiter(firstmate, tree, {3, 4, 6}, time.monotonic() + 5) == 4
+
+
 with tempfile.TemporaryDirectory(prefix="primary-transfer-") as scratch:
     root = Path(scratch)
     home = root / "relay home"
@@ -25,12 +49,12 @@ echo "$1 $2" >> "$CALLS"
 case "$1 $2" in
   "pane process-info")
     if [ -f "$TARGET/incoming" ]; then
-      read -r shell helper pid < "$TARGET/incoming"
+      read -r shell helper wrapper pid < "$TARGET/incoming"
       if [ "$4" = test-outgoing ]; then
         shell=$(cat "$TARGET/owner")
         pid=$shell
       fi
-      printf '{"result":{"process_info":{"pane_id":"%s","shell_pid":%s,"foreground_processes":[{"pid":%s},{"pid":%s}]}}}\n' "$4" "$shell" "$helper" "$pid"
+      printf '{"result":{"process_info":{"pane_id":"%s","shell_pid":%s,"foreground_processes":[{"pid":%s},{"pid":%s},{"pid":%s}]}}}\n' "$4" "$shell" "$helper" "$wrapper" "$pid"
       exit 0
     fi
     printf '{"result":{"process_info":{"foreground_processes":[{"pid":%s}]}}}\n' "$(cat "$TARGET/helper")" ;;
@@ -43,7 +67,7 @@ case "$1 $2" in
     cd "$TARGET" || exit 1
     HERDR_PANE_ID="$3" PATH="$TARGET/fake:$PATH" bash -c "$4" ;;
   "pane read") exit 0 ;;
-  "pane close") exit 0 ;;
+  "pane close") echo "$3" >> "$TARGET/closed"; exit 0 ;;
   *) exit 2 ;;
 esac
 """)
@@ -154,38 +178,120 @@ done
             assert "pane split" not in log.read_text() and not list(state.glob("relay-*"))
             assert all((p.stat().st_ino, p.read_bytes()) == value for p, value in original.items())
 
-            # Both panes have helper processes. Only one incoming subtree
-            # runs the actual native wait. Exercise the complete lock switch.
+            # Herdr can list a helper, Bash and Claude in the same pane.
+            # The launcher and Claude are ancestors of one native wait.
             (home / "bin").rename(home / "legacy")
-            (home / "bin").symlink_to(firstmate / "bin")
+            (home / "bin").mkdir()
+            for source in (firstmate / "bin").iterdir():
+                if source.name != "fm-session-start.sh":
+                    (home / "bin" / source.name).symlink_to(source)
+            # Stand in for startup and watcher liveness in this disposable
+            # home. The native lock, delivery, ack and detached closer run.
+            startup = home / "bin/fm-session-start.sh"
+            startup.write_text(r"""#!/usr/bin/env bash
+set -e
+. bin/fm-wake-lib.sh
+test "$(cat state/.lock)" = "$CLIENT_PID"
+echo "$CLIENT_PID" > state/.session-start-complete
+echo "$CLAUDE_CODE_SESSION_ID" > state/.lock-session
+mkdir state/.watch.lock state/.watch-continuity.lock
+echo "$WATCH_PID" > state/.watch-continuity.lock/pid
+fm_pid_identity "$CLIENT_PID" > state/.watch-continuity.lock/session-identity
+echo "$WATCH_PID" > state/.watch.lock/pid
+fm_pid_identity "$WATCH_PID" > state/.watch.lock/pid-identity
+echo "$FM_HOME" > state/.watch.lock/fm-home
+echo "$FM_HOME/bin/fm-watch.sh" > state/.watch.lock/watcher-path
+touch state/.last-watcher-beat
+""")
+            startup.chmod(0o755)
             (home / "drop").unlink()
             (home / "owner").write_text(str(owner.pid))
+            (home / "closed").unlink(missing_ok=True)
+            queue = state / ".wake-queue"
+            now = int(time.time())
+            rows = [f"{now}\t{i}\tsignal\tfixture-{i}\tTest notice {i}\n" for i in range(1, 95)]
+            queue.write_text("".join(rows[:21]))
             launch()
             mark, = state.glob("relay-start.*")
+            record, = state.glob("relay-launch.*")
+            command_line = record.read_text().splitlines()[3].removeprefix("command=")
+            assert command_line in json.loads((home / "args").read_text())[-1]
+            native_session = str(uuid.uuid4())
+            transcript = home / f"{native_session}.jsonl"
+            transcript.write_text('{"type":"assistant"}\n')
+            payload = json.dumps(dict(hook_event_name="Stop", session_id=native_session,
+                                      transcript_path=str(transcript)))
+            (home / "receiver").write_text("export CLIENT_PID=$$\n" + command_line + r""" || exit 1
+SCRIPT_DIR="$FM_HOME/bin"
+. bin/fm-wake-lib.sh
+. bin/fm-session-lock-lib.sh
+. bin/fm-claude-wake-delivery-lib.sh
+OWNER_LOCK="$STATE/.claude-autoarm.lock"
+NATIVE_SESSION=$CLAUDE_CODE_SESSION_ID
+MY_GEN=3
+echo "epoch=3 owner_pid=$$ outcome=arming updated_at=1" > "$STATE/.claude-autoarm-epoch"
+claude_emit_delivery > offered || exit 2
+touch prepared
+while [ ! -f recorded ]; do sleep 0.05; done
+claude_reconcile_delivery > event || exit 3
+touch confirmed
+while :; do sleep 1; done
+""")
             successor = r"""
 sleep 120 &
 helper=$!
-"$1" -c 'printf started > "$TARGET"/state/relay-start.*; bin/fm-lock.sh wait-release; sleep 30' &
-echo "$$ $helper $!"
+export WATCH_PID=$helper
+bash -c '"$1" "$TARGET/receiver" 2>"$TARGET/errors" & echo "$!" > "$TARGET/client"; wait' _ "$1" &
+wrapper=$!
+while [ ! -s "$TARGET/client" ]; do sleep 0.05; done
+echo "$$ $helper $wrapper $(cat "$TARGET/client")"
 wait
 """
-            incoming_env = dict(env, HERDR_PANE_ID="test-next", FM_HOME=str(home), FM_STATE_OVERRIDE=str(state))
+            incoming_env = dict(env, HERDR_PANE_ID="test-next", FM_HOME=str(home), FM_STATE_OVERRIDE=str(state),
+                                CLAUDE_CODE_SESSION_ID=native_session, PAYLOAD=payload, FM_DIAGNOSTICS="0",
+                                RELAY_CLOSE_WAIT_SECONDS="30", RELAY_WAIT_SECONDS="8")
             with subprocess.Popen(["bash", "-c", successor, "_", str(root / "claude")], cwd=home,
                                   env=incoming_env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   text=True, start_new_session=True) as incoming:
                 try:
                     info = incoming.stdout.readline()
                     (home / "incoming").write_text(info)
+                    wait_for(lambda: mark.read_text() == "started", home / "errors")
                     owner.stdin.write("watch\n")
                     owner.stdin.flush()
                     assert owner.stdout.readline().strip() == "exit=0", (home / "error").read_text()
                     assert (state / ".lock").read_text().strip() == info.split()[-1]
-                    assert (state / ".wake-queue").read_text() == "pending\n"
+                    wait_for((home / "prepared").exists, home / "errors")
+                    assert queue.read_text() == "".join(rows[:21])
                     assert mark.exists() and "pane close" not in log.read_text()
+                    offered = (home / "offered").read_text().removesuffix("\n")
+                    assert all(f"Notice {i}\n" in offered for i in range(1, 22))
+                    with queue.open("a") as stream:
+                        stream.writelines(rows[21:])
+                    body = ('<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n'
+                            '<system-reminder>\nStop hook blocking error from command "Stop": '
+                            f'watcher ready\n{offered}\n\n</system-reminder>')
+                    event = dict(type="user", sessionId=native_session, isSidechain=False, promptSource="system",
+                                 turnOrigin="task_notification", origin={"kind":"task-notification","producer":"session-task"},
+                                 uuid=str(uuid.uuid4()), parentUuid=str(uuid.uuid4()),
+                                 message={"role":"user", "content":body})
+                    with transcript.open("a") as stream:
+                        stream.write(json.dumps(event) + "\n")
+                    (home / "recorded").touch()
+                    wait_for((home / "confirmed").exists, home / "errors")
+                    assert (home / "event").read_text().strip() == event["uuid"]
+                    assert queue.read_text() == "".join(rows[21:])
+                    retired = state / f".lock-retired.{owner.pid}"
+                    assert retired.read_text().splitlines()[4] == "acknowledged"
+                    close_log = state / ".relay-close.log"
+                    wait_for(lambda: close_log.exists() and "closed the outgoing" in close_log.read_text(), close_log)
+                    assert (home / "closed").read_text() == "test-outgoing\n"
+                    assert not mark.exists() and not record.exists()
+                    assert (state / ".lock").read_text().strip() == info.split()[-1]
                 finally:
                     os.killpg(incoming.pid, signal.SIGTERM)
                     incoming.wait(timeout=5)
-            print("ok - native transfer selects the official wait and retains pending wakes before acknowledgement")
+            print("ok - native transfer selects the official wait, confirms 21 notices, keeps 73 and closes only the outgoing pane")
         finally:
             owner.terminate()
             owner.wait(timeout=5)
