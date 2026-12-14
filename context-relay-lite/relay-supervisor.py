@@ -243,6 +243,17 @@ def exit_proof(mark):
     return mark.with_name(f"relay-exit.{mark.name[len('relay-start.'):]}")
 
 
+def dispatch_file(mark):
+    return mark.with_name(f"relay-dispatch.{mark.name[len('relay-start.'):]}")
+
+
+def remove_attempt_files(mark):
+    mark.unlink(missing_ok=True)
+    exit_proof(mark).unlink(missing_ok=True)
+    dispatch_file(mark).unlink(missing_ok=True)
+    Path(str(dispatch_file(mark)) + ".ran").unlink(missing_ok=True)
+
+
 def abandon(home, pane, marker):
     """Retire a failed primary relay and resolve its open action."""
     mark = Path(marker)
@@ -252,8 +263,7 @@ def abandon(home, pane, marker):
     action(mark, "", "resolve")
     for record in list(launch_records(mark)):
         record.unlink(missing_ok=True)
-    mark.unlink(missing_ok=True)
-    exit_proof(mark).unlink(missing_ok=True)
+    remove_attempt_files(mark)
     try:
         owner = int((mark.parent / ".lock").read_text().strip())
         holds_lock = belongs(process_table(timeout=5), owner, pane_shell(session, pane, time.monotonic() + 5))
@@ -444,7 +454,7 @@ def close_verified(session, outgoing, incoming, mark, *supervisor):
     action(mark, handoff, "resolve")
     for record in launch_records(mark):
         record.unlink()
-    mark.unlink()
+    remove_attempt_files(mark)
     return 0
 
 
@@ -595,8 +605,7 @@ def recover_record(record, lines, outgoing):
         return 75
     action(mark, "", "resolve")
     record.unlink(missing_ok=True)
-    mark.unlink(missing_ok=True)
-    exit_proof(mark).unlink(missing_ok=True)
+    remove_attempt_files(mark)
     print(f"relay: retired the failed successor in pane {incoming}", file=sys.stderr)
     if started or expired:
         print("retry-next-stop")
@@ -607,21 +616,22 @@ def original_process(processes, shell, pid, stamp):
     return processes.get(pid, (None, None))[1] == stamp.strip() and belongs(processes, pid, shell)
 
 
-def official_lock_wait(home, processes, candidate, deadline):
-    rows = subprocess.check_output(["ps", "-A", "-o", "pid=,command="], text=True, timeout=remaining(deadline))
+def waiting_foreground(home, processes, candidates, deadline):
+    """Return the unique foreground process containing the official wait."""
+    waiting = set()
+    rows = subprocess.check_output(["ps", "-A", "-ww", "-o", "pid=,command="], text=True, timeout=remaining(deadline))
     for row in rows.splitlines():
         fields = row.split(None, 1)
         if len(fields) != 2 or not fields[1].endswith("fm-lock.sh wait-release"):
-            continue
-        if not belongs(processes, int(fields[0]), candidate):
             continue
         try:
             argv = shlex.split(fields[1])
         except ValueError:
             continue
-        if argv[-2:] in (["bin/fm-lock.sh", "wait-release"], [str(home / "bin/fm-lock.sh"), "wait-release"]):
-            return True
-    return False
+        if (len(argv) == 2 or (len(argv) == 3 and Path(argv[0]).name == "bash")) and argv[-2:] in (
+                ["bin/fm-lock.sh", "wait-release"], [str(home / "bin/fm-lock.sh"), "wait-release"]):
+            waiting.update(pid for pid in candidates if belongs(processes, int(fields[0]), pid))
+    return waiting.pop() if len(waiting) == 1 else None
 
 
 TRANSFERRED = object()
@@ -657,11 +667,12 @@ def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline,
     if not (outgoing_caller or successor_caller):
         return 75
     if allow_transfer and native_transfer and outgoing_caller and belongs(processes, owner, outgoing_shell):
-        foreground = incoming_info.get("foreground_processes", [])
-        candidate = int(foreground[0]["pid"]) if foreground else 0
-        if (belongs(processes, os.getpid(), owner)
-                and belongs(processes, candidate, incoming_shell)
-                and official_lock_wait(home, processes, candidate, deadline)):
+        foreground = {int(row["pid"]) for row in incoming_info.get("foreground_processes", [])}
+        candidates = {pid for pid in foreground if pid != incoming_shell and belongs(processes, pid, incoming_shell)}
+        if candidates and belongs(processes, os.getpid(), owner):
+            candidate = waiting_foreground(home, processes, candidates, deadline)
+            if candidate is None:
+                return 75
             result = subprocess.run(["bash", str(home / "bin/fm-lock.sh"), "transfer",
                                      str(mark), str(candidate)],
                                     env=env, timeout=30)
@@ -794,6 +805,20 @@ def watch(seconds, *args):
         print("relay: marker, destination and outgoing pane do not identify a unique attempt in this session",
               file=sys.stderr)
         return 2
+    if verify is observe_primary and not mark.stat().st_size:
+        launch = next(launch_records(mark), None)
+        if launch and "dispatch-proof" in launch.read_text().splitlines()[3:]:
+            receipt = Path(str(dispatch_file(mark)) + ".ran")
+            limit = time.monotonic() + max(0, int(os.environ.get("RELAY_DISPATCH_SECONDS", "5")))
+            while mark.is_file() and not mark.stat().st_size and not receipt.is_file():
+                if time.monotonic() >= limit:
+                    print(f"relay: pane {pane} did not confirm dispatch of the private launcher. "
+                          "Keep the current primary. If this successor is still at its shell, run "
+                          f"bash {shlex.quote(str(dispatch_file(mark)))} there once. Resume observation with:",
+                          file=sys.stderr)
+                    return 76
+                time.sleep(0.1)
+            deadline = time.monotonic() + period
     handoff = options[0] if verify is observe else ""
     home, state, _ = firstmate(mark, handoff)
     record = next(launch_records(mark), None) if home and (home / "bin/fm-primary-action.sh").is_file() else None
@@ -815,7 +840,9 @@ def watch(seconds, *args):
     session = os.environ.get("HERDR_SESSION") or "default"
     while mark.exists():
         if verify is observe_primary and exit_proof(mark).is_file() and not mark.stat().st_size:
-            break
+            print(f"relay: the launcher in pane {pane} exited before the official lock wait. "
+                  "The outgoing primary stays. Inspect that pane and resume with:", file=sys.stderr)
+            return 76
         if settling and mark.stat().st_size:
             settling = False
             deadline = max(deadline, time.monotonic() + period)

@@ -285,8 +285,16 @@ def read_text(path, *args, **kwargs):
 pathlib.Path.read_text = read_text
 """)
     (fake / 'herdr').write_text('''#!/usr/bin/env python3
-import json, os, sys
+import json, os, shlex, sys
 from pathlib import Path
+if sys.argv[2] == 'run' and sys.argv[4].startswith('bash '):
+    # This terminal records a delivered command without opening a real client.
+    dispatch = Path(shlex.split(sys.argv[4])[1])
+    assert dispatch.name.startswith('relay-dispatch.') and dispatch.stat().st_mode & 0o777 == 0o600
+    sys.argv[4] = dispatch.read_text().splitlines()[-1]
+    if not os.environ.get('FAKE_REJECT_RUN'):
+        Path(str(dispatch) + '.ran').touch()
+        dispatch.unlink()
 with open(os.environ['HERDR_LOG'], 'a') as stream:
     stream.write(' '.join(sys.argv[1:]) + "\\n")
 command = sys.argv[2]
@@ -580,6 +588,7 @@ done
     run_file = home / 'run-command'
     env.update(FAKE_PID='99999999', HERDR_RUN_FILE=str(run_file), FAKE_AGENT='claude', RELAY_CLOSE_WAIT_SECONDS='1',
                FAKE_SCREEN=str(here / 'tests/startup-dialogs/claude.txt'))
+    (state / '.lock').write_text('55555\n')
     log.write_text('')
     result = subprocess.run(command + ['claude', 'm1', 'high'], env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 1, result.stderr
@@ -594,7 +603,7 @@ done
     assert '.relay-close.log' in prompt and 'only if that log' in prompt and 'Then verify this same relay' not in prompt, prompt
     state = home / 'state'
     wait_calls, starts, owner = state / 'wait-calls', state / 'session-starts', state / 'owner-live'
-    shared_release = state / '.lock-retired.99999999.1234'
+    shared_release = state / '.lock-retired.55555.1234'
     shared_receipt = home / 'release proof' / 'outgoing-retired.json'
     for scenario in ('owner exits', 'owner stays live'):
         wait_calls.unlink(missing_ok=True); starts.unlink(missing_ok=True)

@@ -32,7 +32,9 @@ To verify or continue an existing relay, use its original `--watch` command with
 The first command marks that the successor started waiting, then runs `bin/fm-lock.sh wait-release`.
 Run `--launch` as an ordinary foreground command of the outgoing primary.
 For homes with native transfer, update Firstmate to support `bin/fm-lock.sh transfer --check-owner` before upgrading the relay.
-The launcher checks ownership before opening a pane. Resuming an existing attempt with `--watch` remains available after ownership changes.
+The launcher checks the session lock owner and its process start time before opening a pane. A foreground helper can exit without invalidating that identity. Resuming an existing attempt with `--watch` remains available after ownership changes.
+The pane receives a short command for a private, single-use launcher. Dispatch confirmation is separate from the successor's lock wait. If confirmation is missing, inspect the recorded pane and continue the same attempt. Do not open another successor.
+The managed launcher reads the target home's `config/claude-permission-mode`. If your device policy allows automatic approvals, the value `auto` selects Claude's `--permission-mode auto`. With no configured mode Claude uses its own policy and may request approval. A relay never enables automatic approval on its own.
 With a compatible Firstmate, the outgoing observer requests native transfer to that same live successor.
 A manual relay retains both panes when transfer is refused or unavailable.
 Before closing, the relay verifies the successor's lock, startup, watchdog, and native wake proof.

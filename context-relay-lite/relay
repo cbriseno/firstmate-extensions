@@ -7,6 +7,8 @@
 # relay --watch FIRSTMATE_HOME NEW_PANE START_FILE [--release-receipt ABSOLUTE_FILE]
 # Run --launch as a foreground command of the outgoing primary. Native
 # transfer homes must support the read-only transfer --check-owner probe.
+# A private one-shot launcher confirms dispatch in RELAY_DISPATCH_SECONDS
+# (default 5). Missing confirmation retains the same pane and attempt.
 # Use --launch only with authority to open a successor. Authority to watch
 # a recorded marker and pane applies only to that attempt, even if it expires.
 # Run after /stow. The successor's first foreground command writes START_FILE
@@ -166,9 +168,14 @@ else
       cmd=("$home/bin/fm-primary-launch.sh" "$harness" "${cmd[@]:1}")
     fi
   fi
-  if [ "$automatic" = 1 ] || [ "$mode" = --recover-auto ]; then
-    IFS= read -r old < "$home/state/.lock"
-    case "$old" in ''|*[!0-9]*|0|1) exit 75 ;; esac
+  anchored=0
+  if [ "$supervisor" = 0 ] && { [ "$automatic" = 1 ] || [ "$mode" = --recover-auto ] ||
+      supports_transfer "$home" || [ -e "$home/state/.lock" ]; }; then
+    # A short-lived foreground helper can disappear during the lock wait.
+    # Use the same PID and birth time for manual launches and Stop retries.
+    anchored=1
+    old=$(cat "$home/state/.lock" 2>/dev/null) || old=
+    case "$old" in ''|*[!0-9]*|0*|1) echo 'relay: missing or invalid outgoing session lock' >&2; exit 75 ;; esac
   elif [ "$supervisor" = 0 ]; then
     old=$(foreground_pid)
   fi
@@ -177,7 +184,10 @@ else
   identity_pid=${old:-$old_vigilance}
   start=$(process_start "$identity_pid") || start=
   [ -n "$start" ] || start=unknown
-  [ "$automatic" = 0 ] || [ "$start" != unknown ] || exit 75
+  if [ "$anchored" = 1 ] && [ "$start" = unknown ]; then
+    echo 'relay: cannot verify the outgoing lock owner birth time' >&2
+    exit 75
+  fi
   record=$(launch_record "$identity_pid" "$start")
   launch_lock="$home/state/relay-launch.lock"
   lock_wait=${RELAY_LOCK_WAIT_SECONDS:-10}
@@ -197,21 +207,17 @@ else
   trap 'rm -f -- "$launch_lock/owner"; rmdir -- "$launch_lock"' EXIT
   printf '%s\n%s\n' "$$" "$(process_start "$$")" > "$launch_lock/owner"
   trap 'exit 1' HUP INT TERM
-  if [ "$supervisor" = 0 ] && [ "$automatic" = 0 ] && [ "$mode" != --recover-auto ] &&
-      IFS= read -r owner 2>/dev/null < "$home/state/.lock" && [ "$owner" != "$old" ]; then
-    owner_start=$(process_start "$owner") || owner_start=
-    if [ -n "$owner_start" ]; then
-      owner_record=$(launch_record "$owner" "$owner_start")
-      [ ! -f "$owner_record" ] || record=$owner_record
-    fi
-  fi
-  if { [ "$mode" = --recover-auto ] || [ "$automatic" = 1 ]; } && [ ! -f "$record" ]; then
-    # Automatic launches now use the real anchor. Preserve an existing
-    # foreground-keyed launch when an older or manual launch used that PID.
-    foreground=$(foreground_pid)
-    foreground_start=$(process_start "$foreground") || foreground_start=unknown
-    foreground_record=$(launch_record "$foreground" "${foreground_start:-unknown}")
-    [ ! -f "$foreground_record" ] || record=$foreground_record
+  if [ "$anchored" = 1 ] && [ ! -f "$record" ]; then
+    # Only look up the foreground PID to resume a pre-upgrade record.
+    for prior in "$home"/state/relay-launch.*; do
+      [ -f "$prior" ] || continue
+      if foreground=$(foreground_pid 2>/dev/null); then
+        foreground_start=$(process_start "$foreground") || foreground_start=unknown
+        foreground_record=$(launch_record "$foreground" "${foreground_start:-unknown}")
+        [ ! -f "$foreground_record" ] || record=$foreground_record
+      fi
+      break
+    done
   fi
   if [ "$mode" = --recover-auto ]; then
     [ -f "$record" ] || exit 0
@@ -247,6 +253,11 @@ else
         fi
         exit 1
       }
+    fi
+    if [ "$anchored" = 1 ] && { [ "$(cat "$home/state/.lock" 2>/dev/null)" != "$old" ] ||
+        [ "$(process_start "$old")" != "$start" ]; }; then
+      echo 'relay: outgoing lock owner changed during launch; no pane opened' >&2
+      exit 75
     fi
     started=$(mktemp "$home/state/relay-start.XXXXXX")
     launch_env=
@@ -349,13 +360,38 @@ else
       exit_proof="$home/state/relay-exit.${started##*.}"
       printf -v launch_command "%s; [ ! -f %q ] || [ -s %q ] || printf '' > %q" \
         "$launch_command" "$started" "$started" "$exit_proof"
+      # Keep long prompts and shell quoting off the terminal input line.
+      # The new pane starts in --cwd. Only that pane can claim this launcher.
+      dispatch="$home/state/relay-dispatch.${started##*.}"
+      if ! (
+        umask 077
+        set -C
+        {
+          # shellcheck disable=SC2016 # The successor checks its own pane.
+          printf '[[ "${HERDR_PANE_ID:-}" = %q && "${HERDR_SESSION:-default}" = %q ]] || exit 1\n' "$new" "$session"
+          printf '[[ -f %q && ! -s %q ]] || exit 1\n' "$started" "$started"
+          # shellcheck disable=SC2016 # Evaluated in the pane's private launcher.
+          printf '%s\n' '(umask 077; set -C; : > "$0.ran") || exit 1' 'rm -f -- "$0" || exit 1'
+          # A sibling shell can inherit the server's unrelated home.
+          # shellcheck disable=SC2016
+          printf 'if [[ "${FM_HOME:-}" != %q ]]; then unset FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE FM_PROJECTS_OVERRIDE FM_WAKE_QUEUE FM_WAKE_QUEUE_LOCK; fi\n' "$home"
+          printf 'export FM_HOME=%q FM_STATE_OVERRIDE=%q\n' "$home" "$home/state"
+          printf '%s\n' "$launch_command"
+        } > "$dispatch"
+      ); then
+        herdr pane close "$new" --session "$session" >/dev/null || true
+        rm -f -- "$started"
+        echo 'relay: could not prepare the private successor launcher' >&2
+        exit 1
+      fi
+      printf -v launch_command 'bash %q' "$dispatch"
     fi
     # Publish the identity before dispatch so an interrupted launch can recover it.
     {
       printf '%s\n%s\n%s\ncommand=%s\n' "$new" "$started" "${old_start:-$start}" \
         "${start_command:-$ready_command}"
       if [ "$supervisor" = 0 ]; then
-        printf 'session=%s\nexit-proof\n' "$session"
+        printf 'session=%s\nexit-proof\ndispatch-proof\n' "$session"
         if [ "$automatic" = 1 ]; then
           printf 'auto-shell=%s\n' "$auto_shell"
         else
@@ -368,9 +404,11 @@ else
       fi
     } > "$record"
     if ! herdr pane run "$new" "$launch_command" --session "$session"; then
-      if [ "$automatic" = 0 ] && [ ! -s "$started" ] && herdr pane close "$new" --session "$session" >/dev/null; then
+      if [ "$automatic" = 0 ] && [ ! -s "$started" ] &&
+          { [ "$supervisor" = 1 ] || [ ! -f "$dispatch.ran" ]; } &&
+          herdr pane close "$new" --session "$session" >/dev/null; then
         rm -f -- "$record" "$started"
-        [ "$supervisor" = 1 ] || rm -f -- "$exit_proof"
+        [ "$supervisor" = 1 ] || rm -f -- "$exit_proof" "$dispatch" "$dispatch.ran"
         exit 1
       fi
       echo 'relay: successor dispatch could not be confirmed; retaining this attempt' >&2
@@ -391,6 +429,10 @@ elif [ -n "$release_receipt" ]; then
 fi
 RELAY_AUTO_LAUNCH="${automatic:-0}" python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-30}" \
   "$@" || result=$?
+if [ "$result" = 76 ]; then
+  print_watch >&2
+  exit 1
+fi
 [ "$result" = 75 ] || exit "$result"
 printf 'relay: successor in pane %s has not confirmed readiness; this primary stays. Check the native dialog or the handoff, then resume this SAME successor:\n' "$new" >&2
 print_watch >&2
