@@ -375,7 +375,12 @@ else
           # A sibling shell can inherit the server's unrelated home.
           # shellcheck disable=SC2016
           printf 'if [[ "${FM_HOME:-}" != %q ]]; then unset FM_CONFIG_OVERRIDE FM_DATA_OVERRIDE FM_PROJECTS_OVERRIDE FM_WAKE_QUEUE FM_WAKE_QUEUE_LOCK; fi\n' "$home"
-          printf 'export FM_HOME=%q FM_STATE_OVERRIDE=%q\n' "$home" "$home/state"
+          # The session already uses the home's state directory. Passing
+          # that default as an override prevents the native migration check.
+          printf 'unset STATE FM_STATE_OVERRIDE\nexport FM_HOME=%q\n' "$home"
+          # shellcheck disable=SC2016 # Keep nonstandard home overrides explicit.
+          printf '%s\n' 'if [[ "${FM_CONFIG_OVERRIDE:-}" = "$FM_HOME/config" ]]; then unset FM_CONFIG_OVERRIDE; fi' \
+            'if [[ "${FM_DATA_OVERRIDE:-}" = "$FM_HOME/data" ]]; then unset FM_DATA_OVERRIDE; fi'
           printf '%s\n' "$launch_command"
         } > "$dispatch"
       ); then

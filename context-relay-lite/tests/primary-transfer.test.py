@@ -145,7 +145,13 @@ done
             (home / 'accept').touch()
             (home / 'fake').mkdir()
             client = home / 'fake/claude'
-            client.write_text('#!/usr/bin/env python3\nimport json, os, sys\n'
+            client.write_text('#!/usr/bin/env python3\nimport json, os, sys, subprocess\n'
+                              'home = os.environ["TARGET"]\n'
+                              'assert os.environ["FM_HOME"] == home\n'
+                              'if os.path.exists(home + "/bin/fm-upgrade.sh"):\n'
+                              '    result = subprocess.run(["bash", home + "/bin/fm-upgrade.sh", "check"], '
+                              'env=dict(os.environ, FM_ROOT_OVERRIDE=home), capture_output=True, text=True)\n'
+                              '    with open(home + "/upgrade", "w") as f: print(result.returncode, result.stderr, file=f)\n'
                               'with open(os.environ["TARGET"] + "/args", "w") as out: json.dump(sys.argv[1:], out)\n')
             client.chmod(0o755)
 
@@ -163,6 +169,7 @@ done
             sent = (home / "sent").read_text()
             assert len(sent.encode()) < 256 and "Take the firstmate role" not in sent, sent
             received = json.loads((home / "args").read_text())
+            assert (home / "upgrade").read_text().strip() == "0", (home / "upgrade").read_text()
             assert "--permission-mode" not in received and "--dangerously-skip-permissions" not in received
             assert "fm-lock.sh wait-release" in received[-1] and "close-after-ack" in received[-1]
             launch()
@@ -229,6 +236,8 @@ touch state/.last-watcher-beat
             (home / "drop").unlink()
             (home / "owner").write_text(str(owner.pid))
             (home / "closed").unlink(missing_ok=True)
+            subprocess.run(["git", "init", "-q", str(home)], check=True)
+            (home / "AGENTS.md").touch()
             queue = state / ".wake-queue"
             now = int(time.time())
             rows = [f"{now}\t{i}\tsignal\tfixture-{i}\tTest notice {i}\n" for i in range(1, 95)]
@@ -250,12 +259,23 @@ SCRIPT_DIR="$FM_HOME/bin"
 . bin/fm-claude-wake-delivery-lib.sh
 OWNER_LOCK="$STATE/.claude-autoarm.lock"
 NATIVE_SESSION=$CLAUDE_CODE_SESSION_ID
-MY_GEN=3
-echo "epoch=3 owner_pid=$$ outcome=arming updated_at=1" > "$STATE/.claude-autoarm-epoch"
-claude_emit_delivery > offered || exit 2
+export CLAUDE_PID=$$
+sleep 120 &
+arm=$!
+identity=$(fm_pid_identity "$arm") || exit 97
+printf 'epoch=3 owner_pid=%s outcome=arming updated_at=1\n%s\n' "$arm" "$identity" > "$STATE/.claude-autoarm-epoch"
+echo announced:downtime:fixture > "$STATE/.watcher-down"
+cp "$STATE/.claude-autoarm-epoch" original-claim
+stop() { printf '%s\n' "$PAYLOAD" | bin/fm-claude-stop-autoarm.sh 2>"$1"; }
+rc=0
+stop offered || rc=$?
+if [ "$rc" != 2 ]; then echo "first Stop exited $rc without delivering the due batch" >&2; touch failed; exit 2; fi
+stop duplicate && [ ! -s duplicate ] && cmp original-claim "$STATE/.claude-autoarm-epoch" || exit 4
 touch prepared
 while [ ! -f recorded ]; do sleep 0.05; done
-claude_reconcile_delivery > event || exit 3
+stop after-confirm || exit 3
+jq -er '.event' "$DELIVERY_RECORD" > event || exit 5
+cmp original-claim "$STATE/.claude-autoarm-epoch" || exit 6
 touch confirmed
 while :; do sleep 1; done
 """)
@@ -283,7 +303,8 @@ wait
                     owner.stdin.flush()
                     assert owner.stdout.readline().strip() == "exit=0", (home / "error").read_text()
                     assert (state / ".lock").read_text().strip() == info.split()[-1]
-                    wait_for((home / "prepared").exists, home / "errors")
+                    wait_for(lambda: (home / "prepared").exists() or (home / "failed").exists(), home / "errors")
+                    assert not (home / "failed").exists(), (home / "errors").read_text()
                     assert queue.read_text() == "".join(rows[:21])
                     assert mark.exists() and "pane close" not in log.read_text()
                     offered = (home / "offered").read_text().removesuffix("\n")
