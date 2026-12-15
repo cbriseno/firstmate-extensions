@@ -264,6 +264,16 @@ else
     start_command=''
     ready_command=''
     if [ "$supervisor" = 0 ]; then
+      # Herdr gives the new pane its server's PATH. A managed owner may
+      # have selected a different Codex release for this session. Keep that
+      # local selection only when the caller still resolves the same file.
+      if [ "$harness" = codex ] && [ -n "${FM_CODEX_NATIVE_ENDPOINT:-}" ] &&
+         [ "${cmd[0]}" = "$home/bin/fm-primary-launch.sh" ] &&
+         [[ ${FM_CODEX_NATIVE_EXE:-} = /*/codex && $FM_CODEX_NATIVE_EXE != *:* && $FM_CODEX_NATIVE_EXE != *$'\n'* ]] &&
+         [ -x "$FM_CODEX_NATIVE_EXE" ] && [ "$FM_CODEX_NATIVE_EXE" -ef "$(command -v codex)" ]; then
+        # shellcheck disable=SC2016 # Expand the new pane's PATH at launch.
+        printf -v launch_env 'export PATH=%q:"$PATH"; ' "${FM_CODEX_NATIVE_EXE%/*}"
+      fi
       start_command=$(RELAY_AUTO_LAUNCH="$automatic" python3 "$relay_helper" native-command "$home" "$started" "$old")
       on_timeout='the command retires this relay attempt and closes your pane'
       [ "$automatic" = 0 ] || on_timeout='the outgoing owner retires this relay attempt and closes your pane'

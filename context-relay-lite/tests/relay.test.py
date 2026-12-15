@@ -56,6 +56,7 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     (auto_dir / 'relay').write_text('#!/bin/sh\nif [ "$1" = --recover-auto ]; then\n'
                                     '  [ ! -e "$RELAY_CALLS.failed" ] && exit 0; exit 75\nfi\n'
                                     'printf "%s|%s\\n" "$*" "$RELAY_START_SECONDS" >> "$RELAY_CALLS"\n'
+                                    'printf "%s\\n" "${CODEX_THREAD_ID:-absent}" > "$RELAY_CALLS.thread"\n'
                                     '[ "$RELAY_EXIT" = 0 ] || touch "$RELAY_CALLS.failed"\n'
                                     'echo "relay output $RELAY_EXIT"\nexit "$RELAY_EXIT"\n')
     (auto_dir / 'relay').chmod(0o755)
@@ -64,16 +65,34 @@ with tempfile.TemporaryDirectory(prefix='relay-test-') as temporary:
     transcript = home / 'session.jsonl'
     transcript.write_text(json.dumps({'type': 'turn_context', 'payload': {'model': 'gpt-test'}}) + '\n'
                           + json.dumps(codex_row) + '\n')
-    def auto(owner, exit_code, *, pane='w1:p2'):
+    def auto(owner, exit_code, *, pane='w1:p2', native=None, inherited=None):
         (home / 'state/.lock').write_text(f'{owner}\n')
         auto_env = {**env, 'RELAY_CALLS': str(calls), 'RELAY_EXIT': str(exit_code)}
         auto_env.pop('HERDR_PANE_ID', None)
         if pane:
             auto_env['HERDR_PANE_ID'] = pane
         payload = {'transcript_path': str(transcript), 'cwd': str(home), 'stop_hook_active': False}
+        for name in ('CODEX_THREAD_ID', 'FM_CODEX_NATIVE_ENDPOINT'):
+            auto_env.pop(name, None)
+        if native is not None:
+            auto_env['FM_CODEX_NATIVE_ENDPOINT'] = 'unix:///test.sock'
+            payload.update(hook_event_name='Stop', session_id=native)
+        if inherited is not None:
+            auto_env['CODEX_THREAD_ID'] = inherited
         return subprocess.run([sys.executable, str(auto_dir / 'relay-check'), '--auto', '300', str(home)],
                               input=json.dumps(payload), env=auto_env, capture_output=True, text=True, timeout=30)
+    native_id = '44444444-eeee-4000-8000-202612150001'
+    thread_file = Path(str(calls) + '.thread')
+    assert auto(os.getpid(), 0, native=native_id).returncode == 0
+    assert thread_file.read_text().strip() == native_id, 'Stop lost its native thread before relay'
+    calls.unlink()
+    thread_file.unlink()
+    assert auto(os.getpid(), 0, native=native_id, inherited='another').returncode == 2
+    assert not calls.exists() and not thread_file.exists(), 'a conflicting thread reached launch'
+    assert auto(os.getpid(), 0, native='malformed\nvalue').returncode == 2
+    assert not calls.exists() and not thread_file.exists(), 'an invalid thread reached launch'
     result = auto(os.getpid(), 0)
+    assert thread_file.read_text().strip() == 'absent'
     assert result.returncode == 0, result
     assert calls.read_text() == f'--launch {home} codex gpt-test -|180\n', calls.read_text()
     # The real launcher must accept the form relay-check sends: on 9 Dec a
@@ -548,6 +567,26 @@ for line in sys.stdin:
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_text('#!/usr/bin/env bash\n')
     launcher.chmod(0o755)
+    release = home / 'session release'
+    release.mkdir()
+    selected = release / 'codex'
+    selected.write_text('#!/bin/sh\nexit 1\n')
+    selected.chmod(0o700)
+    for matched in (True, False):
+        log.write_text('')
+        candidate = selected if matched else home / 'unrelated' / 'codex'
+        tested = dict(env, FAKE_PID='4249', FAKE_AGENT='codex',
+                      PATH=str(release) + os.pathsep + env['PATH'],
+                      FM_CODEX_NATIVE_ENDPOINT='unix:///fixture.sock', FM_CODEX_NATIVE_EXE=str(candidate))
+        result = subprocess.run(command + ['codex', 'm1', 'high'], env=tested,
+                                capture_output=True, text=True, timeout=20)
+        assert result.returncode == 1, result.stderr
+        invocation = log.read_text().splitlines()[2]
+        assert ('export PATH=' in invocation) == matched, invocation
+        if matched:
+            assert 'session\\ release:"$PATH"' in invocation, invocation
+        for retained in (home / 'state').glob('relay-*'):
+            retained.unlink()
     (home / 'config/primary-model').write_text('sonnet[1m]\n')
     (home / 'config/primary-effort').write_text('high\n')
     env['FAKE_PID'] = '4250'

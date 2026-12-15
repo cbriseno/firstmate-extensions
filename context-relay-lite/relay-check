@@ -15,6 +15,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -306,7 +307,7 @@ def mark_due(home, result):
         pass
 
 
-def auto_relay(home, result, budget):
+def auto_relay(home, result, budget, payload=None):
     """Relay this primary from its Stop hook. Returns the hook's exit and message."""
     fallback = f'Context is {result["used_tokens"]} tokens: relay now (relay skill).'
     owner = lock_owner(home)
@@ -318,6 +319,16 @@ def auto_relay(home, result, budget):
     if owner not in chain:
         # The lock already passed to a successor: this session has nothing to relay.
         return 0, ''
+    # A directly registered Stop may receive the native thread only in the
+    # event. Pass that input to the relay subprocess just as the integrated
+    # hook does. Never infer it from a file, or replace a conflicting caller.
+    thread = None
+    if result['harness'] == 'codex' and os.environ.get('FM_CODEX_NATIVE_ENDPOINT'):
+        thread = (payload or {}).get('session_id')
+        if ((payload or {}).get('hook_event_name') != 'Stop' or not isinstance(thread, str)
+                or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', thread)
+                or os.environ.get('CODEX_THREAD_ID') not in (None, '', thread)):
+            return 2, 'relay-check: native Stop thread is absent or inconsistent. The current primary stays.'
     model = 'configured' if os.path.isfile(os.path.join(home, 'config/primary-model')) else result['model']
     if not os.environ.get('HERDR_PANE_ID') or not result['harness'] or not model:
         return 2, fallback
@@ -330,14 +341,16 @@ def auto_relay(home, result, budget):
                 return 0, ''
             if lock_owner(home) != owner:
                 return 0, ''
-            return run_auto_relay(home, result['harness'], model, budget, record, fallback)
+            return run_auto_relay(home, result['harness'], model, budget, record, fallback, thread)
     except OSError as error:
         return 2, f'{fallback} Cannot read or record automatic relay state: {error}'
 
 
-def run_auto_relay(home, harness, model, budget, record, fallback):
+def run_auto_relay(home, harness, model, budget, record, fallback, thread=None):
     relay = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'relay')
     env = dict(os.environ, RELAY_START_SECONDS=str(max(60, min(600, budget - 120))))
+    if thread:
+        env['CODEX_THREAD_ID'] = thread
     deadline = time.monotonic() + budget
 
     def run_relay(*args, limit=budget, automatic=False):
@@ -440,7 +453,7 @@ def main():
                 print(f'Context is {detail}: relay now. Follow context-relay-lite/supervisor.md: update the handoff (current state only, at most 4096 bytes), run relay --supervisor with your current harness/model/effort and vigilance PID, resolve authorized startup dialogs, and resume the SAME successor with --watch-supervisor until it confirms active vigilance. Keep this supervisor running until then.', file=sys.stderr)
         elif auto:
             mark_due(home, result)
-            code, message = auto_relay(home, result, auto)
+            code, message = auto_relay(home, result, auto, payload)
             if message:
                 print(message, file=sys.stderr)
             return code
