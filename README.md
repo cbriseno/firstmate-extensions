@@ -30,7 +30,11 @@ The relay replaces a Firstmate primary (Claude or Codex) with a fresh session of
 With authority to open a successor, run steps 2-4 from inside the primary's Herdr pane using `context-relay-lite/relay --launch "$FIRSTMATE_HOME" <claude|codex> <model|-> <effort|->`. Use `-` to keep the target harness's default. Update callers of the previous positional launch command when upgrading.
 To verify or continue an existing relay, use its original `--watch` command with the recorded marker and pane. If the attempt expired or the destination changed, get separate authority before running `--launch` again. Give any native consent in the panel that requests it.
 The first command marks that the successor started waiting, then runs `bin/fm-lock.sh wait-release`.
-Run `--launch` as an ordinary foreground command of the outgoing primary.
+Run `--launch` as an ordinary foreground command of the outgoing primary. Avoid pipelines and retain the exit status of the launcher itself.
+Each new primary attempt replaces the current status in `state/.relay-status.json`. The previous close log moves to `state/.relay-close.previous.log`.
+Run `context-relay-lite/relay --status "$FIRSTMATE_HOME" START_FILE` with the start file printed for this attempt to check it independently of display filters. The record includes the exact watch command and separates the launch exit, transfer, session start, first verified Stop, wake acknowledgement, and retirement.
+The status command returns 1 for an unmatched, abandoned or blocked attempt, 75 for pending verification, and 0 for verified retirement with the matching owner. A successful transfer ends the outgoing primary's role while the successor finishes the remaining checks. A pending drain alone leaves the old pane intact.
+Upgrade the Firstmate core and extension together to record the first Stop. A native permission prompt still requires the appropriate consent in its own pane.
 For homes with native transfer, update Firstmate to support `bin/fm-lock.sh transfer --check-owner` before upgrading the relay.
 The launcher checks the session lock owner and its process start time before opening a pane. A foreground helper can exit without invalidating that identity. Resuming an existing attempt with `--watch` remains available after ownership changes.
 The pane receives a short command for a private, single-use launcher. Dispatch confirmation is separate from the successor's lock wait. If confirmation is missing, inspect the recorded pane and continue the same attempt. Do not open another successor.

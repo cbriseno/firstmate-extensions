@@ -502,7 +502,7 @@ for line in sys.stdin:
         (fake / 'fm-lock.sh').write_text(
             '#!/bin/bash\n[ "$*" != "transfer --check-owner" ] || exit 0\n'
             '[ "$1" = transfer-ack ] && [ "$3" = "$FAKE_TRANSFER_OWNER" ] && '
-            '[ "$4" = --drained ] && [ "$(cat "$2")" = started ] && echo drained\n')
+            '[ "$4" = --drained ] && [ "$(cat "$2")" = started ] && echo acknowledged\n')
         (fake / 'fm-wake-lib.sh').write_text(
             'fm_pid_identity() { echo "$1"; }\nfm_watcher_healthy() { test -e "$1/watcher-ready"; }\n')
         (fake / 'fm-primary-wake-lib.sh').write_text(
@@ -635,6 +635,7 @@ done
     prompt = next(arg for arg in pane_command if arg.startswith('Take the firstmate role.'))
     start_command = re.search(r'`([^`]+)`', prompt).group(1)
     assert 'fm-lock.sh wait-release' in start_command and 'kill -0' not in start_command, start_command
+    assert '{ ' not in start_command and 'abandon' in start_command, start_command
     assert f'command={start_command}' in next((home / 'state').glob('relay-launch.*')).read_text().splitlines()
     assert 'state/.lock' in prompt and 'closes your pane' in prompt, 'the successor is told what to do with a live owner'
     # The detached closer verifies the relay; a successor asked to repeat its
@@ -876,10 +877,12 @@ done
                 if rejected is shared_watch:
                     assert '--release-receipt ' in retained.stderr and 'release\\ evidence/' in retained.stderr
                 assert kept == (record.read_bytes(), mark.read_bytes(), (state / '.wake-queue').read_bytes())
-            # A Firstmate that proves the successor's first drain closes on it;
-            # an older one, which refuses --drained, still needs the ack.
+            # Viewing the batch is not evidence that the successor acknowledged it.
             drained = {**direct, 'NATIVE_ACK': 'pending 5', 'DRAINED_SUPPORTED': '1'}
-            for continuation, native_proof in ((watch, direct), (shared_watch, shared), (watch, drained)):
+            pending = subprocess.run(watch, env=drained, capture_output=True, text=True, timeout=10)
+            assert pending.returncode == 1 and 'pane close' not in log.read_text(), pending
+            assert kept == (record.read_bytes(), mark.read_bytes(), (state / '.wake-queue').read_bytes())
+            for continuation, native_proof in ((watch, direct), (shared_watch, shared)):
                 record.write_bytes(kept[0])
                 mark.write_bytes(kept[1])
                 log.write_text('')

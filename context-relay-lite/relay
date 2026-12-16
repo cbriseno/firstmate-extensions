@@ -2,6 +2,10 @@
 # relay --launch FIRSTMATE_HOME HARNESS MODEL EFFORT ('-' keeps the harness default;
 # 'configured' reads config/primary-model or config/primary-effort)
 # relay --recover-auto FIRSTMATE_HOME
+# relay --status FIRSTMATE_HOME [START_FILE]
+# Run without a pipeline. The status record keeps the launcher exit separate
+# from transfer, session start, first Stop, acknowledgement and retirement.
+# --status exits 1 when blocked, 75 while pending, and 0 for a complete handoff.
 # Retire an expired automatic successor while the original owner holds the
 # session lock. Exit 0 if there is no surviving attempt, or 75 if it must be kept.
 # relay --watch FIRSTMATE_HOME NEW_PANE START_FILE [--release-receipt ABSOLUTE_FILE]
@@ -79,6 +83,10 @@ supervisor=0
 release_receipt=
 mode=${1:-}
 case "$mode" in
+  --status)
+    [ "$#" = 2 ] || [ "$#" = 3 ] || exit 2
+    shift
+    exec python3 "$(dirname -- "$0")/relay-supervisor.py" status "$@" ;;
   --supervisor|--watch-supervisor) supervisor=1 ;;
   --launch)
     [ "$#" -eq 5 ] || { echo 'relay: expected --launch FIRSTMATE_HOME HARNESS MODEL EFFORT' >&2; exit 2; }
@@ -418,7 +426,15 @@ else
         esac
       fi
     } > "$record"
+    if [ "$supervisor" = 0 ] && ! python3 "$relay_helper" begin "$started" "$new"; then
+      echo 'relay: cannot record this attempt. The outgoing primary stays.' >&2
+      print_watch >&2
+      exit 1
+    fi
     if ! herdr pane run "$new" "$launch_command" --session "$session"; then
+      if [ "$supervisor" = 0 ]; then
+        python3 "$relay_helper" outcome "$started" "$new" "$mode" 1 || :
+      fi
       if [ "$automatic" = 0 ] && [ ! -s "$started" ] &&
           { [ "$supervisor" = 1 ] || [ ! -f "$dispatch.ran" ]; } &&
           herdr pane close "$new" --session "$session" >/dev/null; then
@@ -444,6 +460,12 @@ elif [ -n "$release_receipt" ]; then
 fi
 RELAY_AUTO_LAUNCH="${automatic:-0}" python3 "$relay_helper" "${RELAY_WAIT_SECONDS:-30}" \
   "$@" || result=$?
+if [ "$supervisor" = 0 ]; then
+  exit_code=$result
+  case "$exit_code" in 75|76) exit_code=1 ;; esac
+  python3 "$relay_helper" outcome "$started" "$new" "$mode" "$exit_code" ||
+    echo 'relay: current status receipt unavailable. Verify the live lock.' >&2
+fi
 if [ "$result" = 76 ]; then
   print_watch >&2
   exit 1
@@ -455,4 +477,8 @@ if [ "$supervisor" = 0 ] && [ -z "$release_receipt" ] && supports_transfer "$hom
   printf 'relay: after native transfer, continue this observation from the lock-owning successor pane.\n' >&2
 fi
 herdr pane read "$new" --source recent-unwrapped --lines 60 --session "$session" >&2 || true
+if [ "$supervisor" = 0 ]; then
+  printf 'relay: exit 1 for %s. No verified handoff. Continue the existing attempt with:\n' "${started##*/}" >&2
+  print_watch >&2
+fi
 exit 1

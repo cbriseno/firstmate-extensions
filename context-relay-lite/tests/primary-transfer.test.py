@@ -277,6 +277,10 @@ stop after-confirm || exit 3
 jq -er '.event' "$DELIVERY_RECORD" > event || exit 5
 cmp original-claim "$STATE/.claude-autoarm-epoch" || exit 6
 touch confirmed
+while [ ! -f allow-first-stop ]; do sleep 0.05; done
+. bin/fm-primary-wake-lib.sh
+. bin/fm-lock-transfer-ack-lib.sh
+fm_transfer_record_stop "$STATE" "$CLIENT_PID" "$(fm_pid_identity "$CLIENT_PID")" || exit 8
 while :; do sleep 1; done
 """)
             successor = r"""
@@ -303,6 +307,9 @@ wait
                     owner.stdin.flush()
                     assert owner.stdout.readline().strip() == "exit=0", (home / "error").read_text()
                     assert (state / ".lock").read_text().strip() == info.split()[-1]
+                    progress = json.loads((state / ".relay-status.json").read_text())
+                    assert progress["transferred"] and progress["owner"] == int(info.split()[-1])
+                    assert not progress["retired"] and progress["attempt"] == mark.name
                     wait_for(lambda: (home / "prepared").exists() or (home / "failed").exists(), home / "errors")
                     assert not (home / "failed").exists(), (home / "errors").read_text()
                     assert queue.read_text() == "".join(rows[:21])
@@ -326,9 +333,14 @@ wait
                     assert queue.read_text() == "".join(rows[21:])
                     retired = state / f".lock-retired.{owner.pid}"
                     assert retired.read_text().splitlines()[4] == "acknowledged"
+                    # Wake acknowledgement alone cannot stand in for the first verified Stop.
+                    assert not (home / "closed").exists() and mark.exists()
+                    (home / "allow-first-stop").touch()
                     close_log = state / ".relay-close.log"
                     wait_for(lambda: close_log.exists() and "closed the outgoing" in close_log.read_text(), close_log)
                     assert (home / "closed").read_text() == "test-outgoing\n"
+                    progress = json.loads((state / ".relay-status.json").read_text())
+                    assert all(progress[field] for field in ("transferred","started","acknowledged","first_stop","retired")), progress
                     assert not mark.exists() and not record.exists()
                     assert (state / ".lock").read_text().strip() == info.split()[-1]
                 finally:

@@ -13,6 +13,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -122,6 +123,85 @@ def launch_records(mark):
             yield record
 
 
+def replace_private(path, text):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".relay-event-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def relay_progress(mark, pane, *, begin=False, **updates):
+    """Observe one launch. No receipt here ever authorizes pane control."""
+    mark = Path(mark)
+    state = mark.parent
+    if state.name != "state" or not re.fullmatch(r"relay-start\.[A-Za-z0-9_-]+", mark.name):
+        return False
+    path = state / ".relay-status.json"
+    try:
+        fd = os.open(state / ".relay-status.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if begin:
+                if not mark.is_file() or mark.is_symlink():
+                    return False
+                data = dict(attempt=mark.name, pane=pane, launch_exit=None, watch_exit=None,
+                            transferred=False, started=False, first_stop=False, acknowledged=False,
+                            retired=False, abandoned=False, blocker="",
+                            watch=shlex.join([str(Path(__file__).with_name("relay")), "--watch",
+                                              str(state.parent), pane, str(mark)]))
+                # A detached writer on the old inode cannot report a close
+                # for the new attempt. Preserve the previous diagnostic.
+                old = state / ".relay-close.log"
+                if old.is_file() and not old.is_symlink():
+                    os.replace(old, state / ".relay-close.previous.log")
+                replace_private(old, f"relay: attempt {mark.name} started. No closure confirmed.\n")
+            else:
+                if path.is_symlink() or not path.is_file():
+                    return False
+                data = json.loads(path.read_text())
+                if data["attempt"] != mark.name or data["pane"] != pane:
+                    return False
+                if data["retired"] or data["abandoned"]:
+                    updates = {k: v for k, v in updates.items() if k in ("launch_exit", "watch_exit")}
+                elif data["transferred"] and updates.get("blocker") == "consent":
+                    updates.pop("blocker")
+            if all(data.get(k) == v for k, v in updates.items()) and not begin:
+                return True
+            data.update(updates)
+            data["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            replace_private(path, json.dumps(data, sort_keys=True) + "\n")
+            return True
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def relay_status(home, marker=None):
+    """A masked shell exit and a different attempt's close log prove nothing."""
+    state = Path(home) / "state"
+    path = state / ".relay-status.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            raise ValueError()
+        data = json.loads(path.read_text())
+        if marker is not None and Path(marker) != state / data["attempt"]:
+            raise ValueError()
+        print(json.dumps(data, sort_keys=True))
+        if data["abandoned"] or (not data["transferred"] and
+                                 (data["blocker"] or data["launch_exit"] == 1)):
+            return 1
+        if not data["blocker"] and all(data[k] is True for k in (
+                "transferred", "started", "first_stop", "acknowledged", "retired")):
+            if (state / ".lock").read_text().strip() == str(data["owner"]):
+                return 0
+        return 75
+    except (OSError, ValueError, KeyError, TypeError):
+        print("relay: no matching outcome for that attempt", file=sys.stderr)
+        return 1
+
+
 def native_command(home, marker, predecessor=None):
     # Use the launch's original shell quoting, including for pre-update records.
     def quote(*values):
@@ -147,7 +227,7 @@ def native_command(home, marker, predecessor=None):
     # the attempt and closes instead of sitting idle.
     if os.environ.get("RELAY_AUTO_LAUNCH") != "1":
         abandon = f'python3 {helper} abandon {root} "$HERDR_PANE_ID" {mark}'
-        wait = f"{{ {wait} || {{ {abandon}; exit 1; }}; }}"
+        wait = f"if ! {wait}; then {abandon}; exit 1; fi"
     return (f"(cd {root} && printf started > {mark} && {wait} && "
             f"FM_SESSION_START_TIMEOUT=600 bin/fm-session-start.sh && {close})")
 
@@ -181,10 +261,8 @@ def close_after_ack(home, pane, marker, predecessor):
     """Close the outgoing primary once the successor drained its wakes.
 
     The proof is line 5 of the predecessor's retirement record, which only the
-    successor's wake drain and acknowledgement write. A Firstmate whose
-    transfer-ack takes --drained also accepts the drain's pending proof: the
-    retired session cannot drain, and unacknowledged wakes stay queued. The
-    closer detaches, reads
+    successor's wake drain and acknowledgement write. A pending drain is
+    still pending. The closer detaches, reads
     that one file each second without starting a process, then runs the same
     verified watch. Its outcome, or the exact command to finish by hand, goes
     to state/.relay-close.log. RELAY_CLOSE_WAIT_SECONDS bounds the wait
@@ -198,8 +276,7 @@ def close_after_ack(home, pane, marker, predecessor):
         limit = int(os.environ.get("RELAY_CLOSE_WAIT_SECONDS", "1800"))
     except ValueError:
         limit = 1800
-    drained = drained_proof_supported(home)
-    when = "your first wake drain runs" if drained else "you acknowledge your pending wakes"
+    when = "you acknowledge your pending wakes and complete your first Stop"
     print(f"relay: the outgoing primary pane closes as soon as {when} "
           f"(outcome in {log})", file=sys.stderr)
     sys.stderr.flush()
@@ -213,19 +290,31 @@ def close_after_ack(home, pane, marker, predecessor):
             vouch = f"{owner} {processes[owner][1]}"
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         pass
+    # Bind output to the current log inode before detaching. The next launch
+    # replaces it, so a late child cannot report success for a new attempt.
+    owner_text = (mark.parent / ".lock").read_text().strip() if (mark.parent / ".lock").is_file() else ""
+    if vouch and owner_text.isdecimal() and owner_text != str(predecessor) and \
+            (mark.parent / ".session-start-complete").is_file() and \
+            (mark.parent / ".session-start-complete").read_text().strip() == owner_text:
+        relay_progress(mark, pane, transferred=True, owner=int(owner_text), started=True,
+                       blocker="acknowledgement")
+    out = open(log, "a", encoding="utf-8")
     if os.fork():
+        out.close()
         return 0
     os.setsid()
-    with open(log, "w") as out:
+    with out:
         os.dup2(out.fileno(), 1)
         os.dup2(out.fileno(), 2)
+    print(f"relay: attempt {mark.name}, successor {pane}, waiting for acknowledgement", flush=True)
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)
     deadline = time.monotonic() + limit
     while mark.exists() and time.monotonic() < deadline:
         proof, receipt = predecessor_receipt(mark, predecessor)
         watch_command = [*watch_args, "--release-receipt", receipt] if receipt else watch_args
-        if proof in ("acknowledged", "empty") or (drained and proof.startswith("pending ")):
+        if proof in ("acknowledged", "empty"):
+            relay_progress(mark, pane, acknowledged=True, blocker="first-stop")
             break
         time.sleep(1)
     else:
@@ -238,7 +327,7 @@ def close_after_ack(home, pane, marker, predecessor):
     if result.returncode:
         print(f"relay: the outgoing primary pane is still open; close it with: {shlex.join(watch_command)}", flush=True)
     else:
-        print("relay: closed the outgoing primary pane", flush=True)
+        print(f"relay: closed the outgoing primary pane for {mark.name}", flush=True)
     os._exit(0)
 
 
@@ -264,6 +353,7 @@ def abandon(home, pane, marker):
         return 1
     session = os.environ.get("HERDR_SESSION") or "default"
     action(mark, "", "resolve")
+    relay_progress(mark, pane, abandoned=True, blocker="startup-timeout")
     for record in list(launch_records(mark)):
         record.unlink(missing_ok=True)
     remove_attempt_files(mark)
@@ -454,7 +544,9 @@ def close_verified(session, outgoing, incoming, mark, *supervisor):
         with Path(handoff).with_name("relay-history.md").open("a") as history:
             history.write(f"Supervisor relay {now}: {outgoing} -> {incoming}; "
                           f"successor vigilance PID {vigilance} confirmed.\n")
-    action(mark, handoff, "resolve")
+    resolved = action(mark, handoff, "resolve")
+    if not supervisor:
+        relay_progress(mark, incoming, retired=True, blocker="" if resolved else "orphaned-action")
     for record in launch_records(mark):
         record.unlink()
     remove_attempt_files(mark)
@@ -688,16 +780,26 @@ def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline,
             result = subprocess.run(["bash", str(home / "bin/fm-lock.sh"), "transfer",
                                      str(mark), str(candidate)],
                                     env=env, timeout=30)
-            return TRANSFERRED if result.returncode == 0 else TRANSFER_REFUSED
+            if result.returncode != 0:
+                return TRANSFER_REFUSED
+            # The command's exit alone is not enough. The registered owner
+            # must still be the exact process on the incoming wait chain.
+            observed = process_table(timeout=3)
+            if ((state / ".lock").read_text().strip() != str(candidate)
+                    or not original_process(observed, incoming_shell, candidate, processes[candidate][1])):
+                return TRANSFER_REFUSED
+            relay_progress(mark, incoming, transferred=True, owner=candidate, blocker="startup")
+            return TRANSFERRED
     if (not belongs(processes, owner, incoming_shell)
             or (state / ".session-start-complete").read_text().strip() != str(owner)):
         return 75
+    relay_progress(mark, incoming, transferred=True, owner=owner, started=True)
     if native_transfer or release_receipt:
         operation = ["transfer-ack", str(mark), str(owner)]
         if release_receipt:
             operation.extend(("--release-receipt", release_receipt))
-        # The successor's first drain suffices where Firstmate can prove it.
-        # An older Firstmate refuses the extra argument as usage (exit 2).
+        # A receipt for the current attempt must be complete. Older releases
+        # that do not recognize the flag return usage (exit 2).
         result = subprocess.run(
             ["bash", str(home / "bin/fm-lock.sh"), *operation, "--drained"],
             env=env, capture_output=True, text=True, timeout=remaining(deadline),
@@ -707,21 +809,32 @@ def observe_primary(outgoing, incoming, marker, release_receipt="", *, deadline,
                 ["bash", str(home / "bin/fm-lock.sh"), *operation],
                 env=env, capture_output=True, text=True, timeout=remaining(deadline),
             )
-        if result.returncode or result.stdout not in ("acknowledged\n", "empty\n", "drained\n"):
+        if result.returncode or result.stdout not in ("acknowledged\n", "empty\n"):
+            relay_progress(mark, incoming, blocker="acknowledgement")
             return 75
+        relay_progress(mark, incoming, acknowledged=True, blocker="first-stop")
     elif transfer_installed or ack_installed or (state / f".lock-retired.{old_pid}").is_file():
         return 75
     result = subprocess.run(
         ["bash", "-c", """
          . "$1/fm-wake-lib.sh" && . "$1/fm-primary-wake-lib.sh" &&
-         identity=$(fm_pid_identity "$2") &&
+         identity=$(fm_pid_identity "$2") || exit 1
+         if [ -s "$1/fm-lock-transfer-ack-lib.sh" ]; then
+           . "$1/fm-lock-transfer-ack-lib.sh" || exit 1
+         fi
+         if declare -F fm_transfer_stop_matches >/dev/null; then
+           fm_transfer_stop_matches "$FM_STATE_OVERRIDE" "$2" "$identity" "$3" || exit 1
+           printf 'verified-stop\n'
+         fi
          fm_primary_continuity_owns "$FM_STATE_OVERRIDE" "$identity" &&
          fm_watcher_healthy "$FM_STATE_OVERRIDE" "$1/fm-watch.sh"
-         """, "bash", str(home / "bin"), str(owner)],
-        env=env, timeout=remaining(deadline),
+         """, "bash", str(home / "bin"), str(owner), str(mark)],
+        env=env, timeout=remaining(deadline), capture_output=True, text=True,
     )
     if result.returncode or (state / ".lock").read_text().strip() != str(owner):
         return 75
+    relay_progress(mark, incoming, first_stop="verified-stop" in result.stdout.splitlines(),
+                   blocker="retirement")
     return retire(session, outgoing, incoming, marker, "primary", str(old_pid), old_stamp)
 
 
@@ -891,6 +1004,8 @@ def watch(seconds, *args):
             if not observed:
                 fallback = startup_fallback(time.monotonic(), fallback, start_limit, screen)
             if observed or time.monotonic() >= fallback:
+                if verify is observe_primary:
+                    relay_progress(mark, pane, blocker="consent" if observed else "startup")
                 follow_up(mark, pane, handoff, record, "consent" if observed else "fallback", observed or command)
                 if mark.exists() and mark.stat().st_size:
                     continue
@@ -907,6 +1022,14 @@ def watch(seconds, *args):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
+    if args[0] == "status" and len(args) in (2, 3):
+        sys.exit(relay_status(*args[1:]))
+    if args[0] == "begin" and len(args) == 3:
+        sys.exit(0 if relay_progress(args[1], args[2], begin=True) else 1)
+    if args[0] == "outcome" and len(args) == 5:
+        mark, pane, operation, code = args[1:]
+        key = "launch_exit" if operation == "--launch" else "watch_exit"
+        sys.exit(0 if relay_progress(mark, pane, **{key: int(code)}) else 1)
     if args[0] == "native-command":
         print(native_command(*args[1:]))
         sys.exit(0)
